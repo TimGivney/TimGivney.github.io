@@ -852,6 +852,33 @@ class AssemblyBuilderTests(unittest.TestCase):
         self.assertAlmostEqual(response["result"]["order_total"],
                                response["result"]["lines"]["landed"] * 5, places=6)
 
+    def test_purchasing_fx_update_changes_order_landed_estimate(self):
+        self.add_assembly("ASM-FX", [{"key": "P-FX", "part": "P-FX", "qty": 1}])
+        self.con.execute("INSERT INTO parts(key,part_number,description) VALUES('P-FX','P-FX','FX test part')")
+        ab.insert_part_cost(self.con, "P-FX", 10, "CNY", "Synthetic", None, "2026-01-01", "test")
+        self.con.commit()
+        with self.http_server() as base:
+            for rate in (0.1, 0.2):
+                status, _ = self.request(base, "POST", "/api/fx", {"currency": "CNY", "rate_to_aud": rate},
+                                         {"Content-Type": "application/json"})
+                self.assertEqual(status, 200)
+                query = urlencode({"order": json.dumps({"ASM-FX": 1}), "destination": "AU"})
+                status, content = self.request(base, "GET", "/api/costing/order?" + query)
+                self.assertEqual(status, 200)
+                estimate = json.loads(content)
+                if rate == 0.1:
+                    first_total = estimate["result"]["lines"]["landed"]
+                else:
+                    second_total = estimate["result"]["lines"]["landed"]
+        self.assertGreater(second_total, first_total)
+
+    def test_purchasing_fx_is_reachable_from_settings_render(self):
+        source = Path(ab.__file__).read_text()
+        self.assertIn("else if(tab==='SETTINGS')await settingsView()", source)
+        self.assertIn("async function settingsView()", source)
+        self.assertIn("data-action=\"save-fx\"", source)
+        self.assertIn("onclick=\"addFx()\"", source)
+
     def test_bom_check_findings_and_acceptance(self):
         for code in ("ASM-A", "ASM-B", "ASM-C"):
             self.con.execute("INSERT INTO assemblies(code,name,type,revision) VALUES(?,?,?,?)",
