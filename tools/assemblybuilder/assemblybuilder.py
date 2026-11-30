@@ -39,39 +39,62 @@ RES = Path(getattr(sys, "_MEIPASS", BASE))
 LOGO = RES / "logo.png"
 if not LOGO.exists():
     LOGO = BASE.parent / "partsfinder" / "logo.png"
+CONFIG_PATH = BASE / "AssemblyBuilder.config.json"
 DEFAULT_DATA_NAME = "AssemblyBuilder_data" if getattr(sys, "frozen", False) and sys.platform != "win32" \
     else "AssemblyBuilder"
-DATA = Path(os.environ.get("ASSEMBLYBUILDER_DATA_DIR", str(BASE / DEFAULT_DATA_NAME))).expanduser()
+
+
+def _configured_data_dir() -> str:
+    try:
+        value = json.loads(CONFIG_PATH.read_text(encoding="utf-8")).get("data_dir")
+        return str(value or "").strip()
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
+DATA = Path(os.environ.get("ASSEMBLYBUILDER_DATA_DIR") or _configured_data_dir() or
+            str(BASE / DEFAULT_DATA_NAME)).expanduser()
 DB_PATH = DATA / "assemblies.db"
 RAW = DATA / "raw"
 FILES = DATA / "files"
 EXPORTS = DATA / "exports"
+IMAGES = DATA / "images"
+IMAGES_IN = DATA / "images_in"
+DRAWINGS_IN = DATA / "drawings_in"
 PREVIEWS: dict[str, dict] = {}
 DWG_PREVIEWS: dict[str, dict] = {}
+_DB_INIT_LOCK = threading.RLock()
+_INITIALIZED_DBS: set[str] = set()
 
 
 def configure_data_dir(path: str | Path) -> None:
     """Set a data folder explicitly (used by tests and portable deployments)."""
-    global DATA, DB_PATH, RAW, FILES, EXPORTS
+    global DATA, DB_PATH, RAW, FILES, EXPORTS, IMAGES, IMAGES_IN, DRAWINGS_IN
     DATA = Path(path)
     DB_PATH = DATA / "assemblies.db"
     RAW = DATA / "raw"
     FILES = DATA / "files"
     EXPORTS = DATA / "exports"
+    IMAGES = DATA / "images"
+    IMAGES_IN = DATA / "images_in"
+    DRAWINGS_IN = DATA / "drawings_in"
 
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS parts (
  key TEXT PRIMARY KEY, part_number TEXT, g_number TEXT, description TEXT, material TEXT,
  classification TEXT, supplier TEXT, supplier_type TEXT, hs_code TEXT, weight_kg REAL,
- suggested_code TEXT, notes TEXT, updated TEXT);
+ suggested_code TEXT, notes TEXT, updated TEXT, exw_cny REAL, tool_cny REAL, moq REAL,
+ labour_hours REAL, packaging_usd REAL, duty_exempt INTEGER DEFAULT 0, web_rrp_aud REAL,
+ po_value_usd_override REAL, landed_usd_override REAL, landed_checkpoint_usd_override REAL, cost_notes TEXT);
 CREATE TABLE IF NOT EXISTS part_costs (
  id INTEGER PRIMARY KEY, part_key TEXT, unit_cost REAL, currency TEXT, supplier TEXT,
  moq REAL, date TEXT, source TEXT, note TEXT, quote_date_raw TEXT);
 CREATE TABLE IF NOT EXISTS assemblies (
  code TEXT PRIMARY KEY, name TEXT, type TEXT NOT NULL DEFAULT 'ASSEMBLY', revision TEXT,
  drawing_ref TEXT, notes TEXT, labour_hours REAL DEFAULT 0, labour_rate REAL DEFAULT 0,
- labour_currency TEXT DEFAULT 'AUD', active INTEGER DEFAULT 1);
+ labour_currency TEXT DEFAULT 'AUD', active INTEGER DEFAULT 1, labour_cny REAL,
+ packaging_usd REAL, weight_kg REAL, hs_code TEXT, web_rrp_aud REAL, reference_landed_usd REAL);
 CREATE TABLE IF NOT EXISTS assembly_other_costs (
  id INTEGER PRIMARY KEY, assembly_code TEXT, name TEXT, amount REAL, currency TEXT DEFAULT 'AUD');
 CREATE TABLE IF NOT EXISTS bom_lines (
@@ -112,49 +135,90 @@ CREATE TABLE IF NOT EXISTS dwg_tables (
  file_id INTEGER, page INTEGER, x0 REAL, y0 REAL, x1 REAL, y1 REAL,
  header_rows INTEGER, columns_json TEXT, revhist_json TEXT, PRIMARY KEY(file_id,page));
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS cost_settings (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS destination_overrides (
+ destination TEXT NOT NULL, key TEXT NOT NULL, value TEXT, PRIMARY KEY(destination,key));
+CREATE TABLE IF NOT EXISTS fx_usd (
+ currency TEXT PRIMARY KEY, usd_per_unit REAL, updated TEXT);
+CREATE TABLE IF NOT EXISTS cost_flows (
+ id INTEGER PRIMARY KEY, scope TEXT NOT NULL, destination TEXT NOT NULL,
+ blocks_json TEXT NOT NULL, updated TEXT, UNIQUE(scope,destination));
+CREATE TABLE IF NOT EXISTS images (
+ code TEXT PRIMARY KEY, filename TEXT NOT NULL, sha256 TEXT NOT NULL, source TEXT, ts TEXT, mtime REAL);
+CREATE TABLE IF NOT EXISTS folder_scan (
+ path TEXT PRIMARY KEY, size INTEGER, mtime REAL, sha256 TEXT, result TEXT, scanned TEXT);
+CREATE TABLE IF NOT EXISTS folder_mappings (
+ stem TEXT PRIMARY KEY, assembly_code TEXT NOT NULL);
 """
 
 
 def db(path: str | Path | None = None) -> sqlite3.Connection:
-    folder = Path(path).parent if path else DATA
+    target = Path(path) if path else DB_PATH
+    folder = target.parent
     folder.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(path or DB_PATH, check_same_thread=False)
+    con = sqlite3.connect(target, timeout=10)
     con.row_factory = sqlite3.Row
-    con.executescript(SCHEMA)
-    # Additive upgrades for databases created by earlier Assembly Builder versions.
-    additions = {
-        "parts": {"suggested_code": "TEXT", "updated": "TEXT"},
-        "part_costs": {"quote_date_raw": "TEXT"},
-        "assemblies": {"labour_hours": "REAL DEFAULT 0", "labour_rate": "REAL DEFAULT 0",
-                       "labour_currency": "TEXT DEFAULT 'AUD'", "active": "INTEGER DEFAULT 1"},
-        "bom_lines": {"section": "TEXT DEFAULT 'BUILD'", "notes": "TEXT", "sort": "INTEGER DEFAULT 0"},
-        "destinations": {"fx_buffer_pct": "REAL DEFAULT 0", "target_margin_pct": "REAL DEFAULT 0"},
-        "issues": {"drawing_file_id": "INTEGER", "drawing_sha256": "TEXT",
-                   "pack_file_id": "INTEGER", "pack_sha256": "TEXT"},
-    }
-    for table, columns in additions.items():
-        present = {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
-        for column, declaration in columns.items():
-            if column not in present:
-                con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
-    for row in con.execute("SELECT id,date,quote_date_raw FROM part_costs"):
-        normalized = parse_date(row["date"])
-        if normalized and normalized != row["date"]:
-            con.execute("UPDATE part_costs SET quote_date_raw=COALESCE(quote_date_raw,date),date=? WHERE id=?",
-                        (normalized, row["id"]))
-    con.executescript("""CREATE INDEX IF NOT EXISTS ix_bom_assembly ON bom_lines(assembly_code,sort,id);
-                         CREATE INDEX IF NOT EXISTS ix_bom_part ON bom_lines(part_key);
-                         CREATE INDEX IF NOT EXISTS ix_cost_part ON part_costs(part_key);
-                         CREATE INDEX IF NOT EXISTS ix_flag_assembly ON flags(assembly_code,resolved);
-                         CREATE INDEX IF NOT EXISTS ix_issue_assembly_ts ON issues(assembly_code,ts);
-                         CREATE INDEX IF NOT EXISTS ix_check_ignores_code ON check_ignores(code);""")
-    con.execute("INSERT OR IGNORE INTO fx(currency, rate_to_aud, date) VALUES('AUD', 1, '')")
-    if con.execute("SELECT COUNT(*) FROM destinations").fetchone()[0] == 0:
-        for name, basis in (("Australia", "FOB"), ("Europe", "CIF"), ("USA", "FOB")):
-            con.execute("INSERT INTO destinations(name, currency, customs_basis) VALUES(?, 'AUD', ?)",
-                        (name, basis))
-    con.commit()
-    return con
+    con.execute("PRAGMA busy_timeout=10000")
+    key = str(target.resolve())
+    try:
+        if key not in _INITIALIZED_DBS:
+            with _DB_INIT_LOCK:
+                if key not in _INITIALIZED_DBS:
+                    con.execute("PRAGMA journal_mode=WAL")
+                    con.executescript(SCHEMA)
+                    additions = {
+                        "parts": {"suggested_code": "TEXT", "updated": "TEXT", "exw_cny": "REAL",
+                                  "tool_cny": "REAL", "moq": "REAL", "labour_hours": "REAL",
+                                  "packaging_usd": "REAL", "duty_exempt": "INTEGER DEFAULT 0",
+                                  "web_rrp_aud": "REAL", "po_value_usd_override": "REAL",
+                                  "landed_usd_override": "REAL", "landed_checkpoint_usd_override": "REAL",
+                                  "cost_notes": "TEXT"},
+                        "part_costs": {"quote_date_raw": "TEXT"},
+                        "assemblies": {"labour_hours": "REAL DEFAULT 0", "labour_rate": "REAL DEFAULT 0",
+                                       "labour_currency": "TEXT DEFAULT 'AUD'", "active": "INTEGER DEFAULT 1",
+                                       "labour_cny": "REAL", "packaging_usd": "REAL", "weight_kg": "REAL",
+                                       "hs_code": "TEXT", "web_rrp_aud": "REAL", "reference_landed_usd": "REAL"},
+                        "bom_lines": {"section": "TEXT DEFAULT 'BUILD'", "notes": "TEXT", "sort": "INTEGER DEFAULT 0"},
+                        "destinations": {"fx_buffer_pct": "REAL DEFAULT 0", "target_margin_pct": "REAL DEFAULT 0"},
+                        "issues": {"drawing_file_id": "INTEGER", "drawing_sha256": "TEXT",
+                                   "pack_file_id": "INTEGER", "pack_sha256": "TEXT"},
+                        "images": {"mtime": "REAL"},
+                    }
+                    for table, columns in additions.items():
+                        present = {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
+                        for column, declaration in columns.items():
+                            if column not in present:
+                                con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
+                    con.executescript("""CREATE INDEX IF NOT EXISTS ix_bom_assembly ON bom_lines(assembly_code,sort,id);
+                                         CREATE INDEX IF NOT EXISTS ix_bom_part ON bom_lines(part_key);
+                                         CREATE INDEX IF NOT EXISTS ix_cost_part ON part_costs(part_key);
+                                         CREATE INDEX IF NOT EXISTS ix_flag_assembly ON flags(assembly_code,resolved);
+                                         CREATE INDEX IF NOT EXISTS ix_issue_assembly_ts ON issues(assembly_code,ts);
+                                         CREATE INDEX IF NOT EXISTS ix_check_ignores_code ON check_ignores(code);""")
+                    con.execute("INSERT OR IGNORE INTO fx(currency, rate_to_aud, date) VALUES('AUD', 1, '')")
+                    if con.execute("SELECT COUNT(*) FROM destinations").fetchone()[0] == 0:
+                        for name, basis in (("Australia", "FOB"), ("Europe", "CIF"), ("USA", "FOB")):
+                            con.execute("INSERT INTO destinations(name, currency, customs_basis) VALUES(?, 'AUD', ?)",
+                                        (name, basis))
+                    seed_cost_defaults(con)
+                    con.commit()
+                    _INITIALIZED_DBS.add(key)
+        with _DB_INIT_LOCK:
+            changed_dates = False
+            for row in con.execute("""SELECT id,date,quote_date_raw FROM part_costs
+                                      WHERE quote_date_raw IS NULL OR date NOT GLOB '????-??-??'"""):
+                raw = row["quote_date_raw"] or row["date"]
+                normalized = parse_date(row["date"]) or parse_date(raw)
+                if normalized and (normalized != row["date"] or row["quote_date_raw"] != raw):
+                    con.execute("UPDATE part_costs SET quote_date_raw=?,date=? WHERE id=?",
+                                (raw, normalized, row["id"]))
+                    changed_dates = True
+            if changed_dates:
+                con.commit()
+        return con
+    except Exception:
+        con.close()
+        raise
 
 
 def now() -> str:
@@ -382,6 +446,264 @@ def landed_cost(*, exploded_lines: list[dict], fx: dict[str, float], fx_buffer_p
     return {"lines": lines, "missing_prices": missing, "duty_pct": duty_pct, "units": units}
 
 
+COST_SETTINGS_DEFAULTS = {
+    "duty_pct": 7, "freight_usd_per_kg": 4, "internal_markup_pct": 45,
+    "tooling_markup_pct": 15, "rrp_markup": 2, "target_margin_pct": 50,
+    "labour_usd_per_hr": 7.5, "hedge_pct": 3, "tier2_discount_pct": 10,
+    "tier1_discount_pct": 20, "approver_initials": "TG",
+}
+COST_FX_DEFAULTS = {"CNY": 0.1503, "AUD": 0.6628, "EUR": 1 / 0.9167, "CAD": 0.7005, "USD": 1}
+
+
+def _block(block_type: str, label: str, params: dict | None = None) -> dict:
+    return {"id": uuid.uuid4().hex[:10], "type": block_type, "label": label,
+            "enabled": True, "params": params or {}}
+
+
+def default_cost_flow(scope: str) -> list[dict]:
+    if scope == "part":
+        return [
+            _block("exw", "EXW CNY"), _block("markup", "Internal markup", {"setting": "internal_markup_pct"}),
+            _block("fx", "Convert CNY to USD", {"from": "CNY"}), _block("labour", "Labour"),
+            _block("packaging", "Packaging"), _block("checkpoint", "PO value", {"name": "PO value"}),
+            _block("tooling", "Tooling"), _block("freight_kg", "Freight by weight"),
+            _block("checkpoint", "Landed", {"name": "Landed"}),
+            _block("pct_of", "Duty", {"setting": "duty_pct", "of": "Landed"}),
+            _block("pct_of", "Hedge", {"setting": "hedge_pct", "of": "Landed"}),
+            _block("checkpoint", "Total landed", {"name": "Total landed"}),
+            _block("multiply", "RRP", {"setting": "rrp_markup", "checkpoint": "RRP"}),
+        ]
+    if scope == "kit":
+        return [
+            _block("children", "Kit contents", {"checkpoint": "Total landed"}),
+            _block("kit_labour", "Kit labour"), _block("checkpoint", "Total landed", {"name": "Total landed"}),
+            _block("multiply", "RRP", {"setting": "rrp_markup", "checkpoint": "RRP"}),
+        ]
+    return [
+        _block("children", "Assembly contents", {"checkpoint": "PO value"}),
+        _block("labour", "Labour"), _block("packaging", "Packaging"),
+        _block("checkpoint", "PO value", {"name": "PO value"}),
+        _block("freight_kg", "Freight by weight"), _block("checkpoint", "Landed", {"name": "Landed"}),
+        _block("pct_of", "Duty", {"setting": "duty_pct", "of": "Landed"}),
+        _block("pct_of", "Hedge", {"setting": "hedge_pct", "of": "Landed"}),
+        _block("checkpoint", "Total landed", {"name": "Total landed"}),
+        _block("multiply", "RRP", {"setting": "rrp_markup", "checkpoint": "RRP"}),
+    ]
+
+
+def seed_cost_defaults(con: sqlite3.Connection) -> None:
+    if not con.execute("SELECT 1 FROM cost_settings LIMIT 1").fetchone():
+        con.executemany("INSERT INTO cost_settings(key,value) VALUES(?,?)",
+                        [(key, str(value)) for key, value in COST_SETTINGS_DEFAULTS.items()])
+    if not con.execute("SELECT 1 FROM fx_usd LIMIT 1").fetchone():
+        con.executemany("INSERT INTO fx_usd(currency,usd_per_unit,updated) VALUES(?,?,?)",
+                        [(currency, rate, now()) for currency, rate in COST_FX_DEFAULTS.items()])
+    if not con.execute("SELECT 1 FROM cost_flows LIMIT 1").fetchone():
+        for destination in ("AU", "US", "EU"):
+            for scope in ("part", "kit", "assembly"):
+                con.execute("INSERT INTO cost_flows(scope,destination,blocks_json,updated) VALUES(?,?,?,?)",
+                            (scope, destination, json.dumps(default_cost_flow(scope)), now()))
+
+
+def cost_settings(con: sqlite3.Connection, destination: str = "AU") -> dict:
+    settings = dict(COST_SETTINGS_DEFAULTS)
+    settings.update({row["key"]: row["value"] for row in con.execute("SELECT key,value FROM cost_settings")})
+    overrides = {row["key"]: row["value"] for row in con.execute(
+        "SELECT key,value FROM destination_overrides WHERE destination=?", (destination,))}
+    settings.update(overrides)
+    return {key: number(value, value) if key != "approver_initials" else clean(value)
+            for key, value in settings.items()}
+
+
+def get_cost_flow(con: sqlite3.Connection, scope: str, destination: str) -> list[dict]:
+    row = con.execute("SELECT blocks_json FROM cost_flows WHERE scope=? AND destination=?",
+                      (scope, destination)).fetchone()
+    return json.loads(row[0]) if row else default_cost_flow(scope)
+
+
+def _cost_fx(con: sqlite3.Connection) -> dict[str, float]:
+    return {row["currency"]: float(row["usd_per_unit"] or 0)
+            for row in con.execute("SELECT currency,usd_per_unit FROM fx_usd")}
+
+
+def evaluate_cost_product(con: sqlite3.Connection, code: str, scope: str = "part",
+                          destination: str = "AU", stack: tuple[str, ...] = (),
+                          cache: dict | None = None) -> dict:
+    """Evaluate one product flow and its children, with all running amounts in USD."""
+    scope = scope.lower()
+    destination = destination.upper()
+    cache = cache if cache is not None else {}
+    cache_key = (scope, destination, code)
+    if cache_key in cache:
+        return cache[cache_key]
+    if scope in ("kit", "assembly"):
+        if code in stack:
+            raise ValueError("Sub-assembly cycle detected: " + " → ".join((*stack, code)))
+        record = con.execute("SELECT * FROM assemblies WHERE code=?", (code,)).fetchone()
+        if not record:
+            raise ValueError(f"assembly not found: {code}")
+        product = dict(record)
+        product_type = "assembly"
+        if clean(record["type"]).upper() == "KIT":
+            product_type = "kit"
+        scope = product_type
+    else:
+        record = con.execute("SELECT * FROM parts WHERE key=?", (code,)).fetchone()
+        if not record:
+            raise ValueError(f"part not found: {code}")
+        product = dict(record)
+        scope = "part"
+
+    settings = cost_settings(con, destination)
+    fx = _cost_fx(con)
+    blocks = get_cost_flow(con, scope, destination)
+    running = 0.0
+    checkpoints: dict[str, float] = {}
+    results, missing = [], []
+    has_exw = product.get("exw_cny") is not None if scope == "part" else True
+
+    def setting_value(key: str) -> float:
+        return float(number(settings.get(key), 0) or 0)
+
+    for item in blocks:
+        before = running
+        params = item.get("params") or {}
+        kind = item.get("type")
+        if item.get("enabled", True):
+            if kind == "exw":
+                if product.get("exw_cny") is None:
+                    has_exw = False
+                running = float(product.get("exw_cny") or 0)
+            elif kind == "markup":
+                running *= 1 + setting_value(params.get("setting", "internal_markup_pct")) / 100
+            elif kind == "fx":
+                currency = clean(params.get("from")).upper()
+                rate = fx.get(currency)
+                if not rate:
+                    missing.append(f"no FX rate for {currency}")
+                    running = 0.0
+                else:
+                    running *= rate
+            elif kind == "labour":
+                if scope == "part":
+                    hours = number(product.get("labour_hours"), 0) or 0
+                    running += hours * setting_value("labour_usd_per_hr")
+                else:
+                    amount = number(product.get("labour_cny"), 0) or 0
+                    rate = fx.get("CNY")
+                    if amount and not rate:
+                        missing.append("no FX rate for CNY")
+                    else:
+                        running += amount * (rate or 0)
+            elif kind == "packaging":
+                running += number(product.get("packaging_usd"), 0) or 0
+            elif kind == "tooling":
+                tool, moq = number(product.get("tool_cny"), 0) or 0, number(product.get("moq"), 0) or 0
+                rate = fx.get("CNY")
+                if tool and not rate:
+                    missing.append("no FX rate for CNY")
+                elif tool and moq:
+                    running += tool * (1 + setting_value("tooling_markup_pct") / 100) * rate / moq
+            elif kind == "freight_kg":
+                running += (number(product.get("weight_kg"), 0) or 0) * setting_value("freight_usd_per_kg")
+            elif kind == "pct_of":
+                pct = setting_value(params.get("setting", ""))
+                if params.get("setting") == "duty_pct" and int(product.get("duty_exempt") or 0):
+                    pct = 0
+                running += checkpoints.get(params.get("of", ""), 0) * pct / 100
+            elif kind == "checkpoint":
+                name = clean(params.get("name") or item.get("label"))
+                if name == "PO value" and product.get("po_value_usd_override") is not None:
+                    running = float(product["po_value_usd_override"])
+                if name == "Landed" and product.get("landed_checkpoint_usd_override") is not None:
+                    running = float(product["landed_checkpoint_usd_override"])
+                if name == "Total landed" and product.get("landed_usd_override") is not None:
+                    running = float(product["landed_usd_override"])
+                checkpoints[name] = running
+            elif kind == "children":
+                if scope == "part":
+                    missing.append("children block is only valid for kits and assemblies")
+                else:
+                    child_checkpoint = clean(params.get("checkpoint")) or "Total landed"
+                    for line in con.execute("SELECT part_key,qty FROM bom_lines WHERE assembly_code=? ORDER BY sort,id",
+                                            (code,)):
+                        child_key = clean(line["part_key"])
+                        qty = number(line["qty"], 0) or 0
+                        if not child_key:
+                            missing.append(f"unpriced child on item {line['part_key'] or '(blank)'}")
+                            continue
+                        child_assembly = con.execute("SELECT type FROM assemblies WHERE code=?", (child_key,)).fetchone()
+                        child_scope = "kit" if child_assembly and clean(child_assembly["type"]).upper() == "KIT" \
+                            else "assembly" if child_assembly else "part"
+                        try:
+                            child = evaluate_cost_product(con, child_key, child_scope, destination,
+                                                          (*stack, code), cache)
+                        except ValueError as exc:
+                            missing.append(str(exc))
+                            continue
+                        amount = child.get("checkpoints", {}).get(child_checkpoint)
+                        if amount is None or child.get("unpriced"):
+                            missing.append(f"{child_key}: {child.get('missing_reason') or 'missing checkpoint ' + child_checkpoint}")
+                        else:
+                            running += qty * amount
+            elif kind == "kit_labour":
+                rate = fx.get("CNY")
+                amount = number(product.get("labour_cny"), 0) or 0
+                if amount and not rate:
+                    missing.append("no FX rate for CNY")
+                else:
+                    running += amount * (rate or 0)
+            elif kind == "fixed":
+                currency = clean(params.get("currency") or "USD").upper()
+                rate = fx.get(currency)
+                amount = number(params.get("amount"), 0) or 0
+                if not rate:
+                    missing.append(f"no FX rate for {currency}")
+                else:
+                    running += amount * rate
+            elif kind == "multiply":
+                name = clean(params.get("checkpoint") or item.get("label"))
+                checkpoints[name] = running * setting_value(params.get("setting", "rrp_markup"))
+            else:
+                missing.append(f"unsupported cost block: {kind or '(unknown)'}")
+        contribution = running - before if kind != "multiply" else 0.0
+        results.append({**item, "contribution": contribution, "value_after": running})
+
+    if scope == "part" and not has_exw:
+        missing.append("no EXW CNY cost")
+    total_usd = checkpoints.get("Total landed")
+    if total_usd is None:
+        missing.append("flow has no Total landed checkpoint")
+    missing_reason = "; ".join(dict.fromkeys(missing))
+    unpriced = bool(missing_reason)
+    usd_per_aud = fx.get("AUD")
+    landed_aud = total_usd / usd_per_aud if total_usd is not None and usd_per_aud else None
+    web_rrp = number(product.get("web_rrp_aud"))
+    settings_target = setting_value("target_margin_pct")
+
+    def sell_price(price):
+        if price is None or landed_aud is None:
+            return {"price_aud": price, "margin_pct": None, "below_target": False}
+        margin = (1 - landed_aud / price) * 100 if price else None
+        return {"price_aud": price, "margin_pct": margin,
+                "below_target": margin is not None and margin < settings_target}
+
+    web = sell_price(web_rrp)
+    tier1 = sell_price(web_rrp * (1 - setting_value("tier1_discount_pct") / 100) if web_rrp is not None else None)
+    tier2 = sell_price(web_rrp * (1 - setting_value("tier2_discount_pct") / 100) if web_rrp is not None else None)
+    rrp_usd = checkpoints.get("RRP")
+    result = {"code": code, "scope": scope, "destination": destination, "product": product,
+              "blocks": results, "checkpoints": checkpoints, "po_value_usd": checkpoints.get("PO value"),
+              "landed_usd": total_usd, "landed_aud": landed_aud, "rrp_usd": rrp_usd,
+              "rrp_aud": rrp_usd / usd_per_aud if rrp_usd is not None and usd_per_aud else None,
+              "web_rrp_aud": web_rrp, "web": web, "tier1": tier1, "tier2": tier2,
+              "target_margin_pct": settings_target, "unpriced": unpriced,
+              "missing_reason": missing_reason, "missing": list(dict.fromkeys(missing)),
+              "reference_landed_usd": product.get("reference_landed_usd")}
+    cache[cache_key] = result
+    return result
+
+
 def _headers(row) -> dict[str, int]:
     return {re.sub(r"\s+", " ", clean(value).lower()): i for i, value in enumerate(row) if clean(value)}
 
@@ -513,6 +835,258 @@ def parse_import(path: str | Path, mode: str = "workbook", assembly_code: str = 
                     if code and issue:
                         parsed["flags"].append({"assembly_code": code, "item": clean(_value(row, h, "item")), "issue": issue})
     return parsed
+
+
+def _cost_header_map(row) -> dict[str, int]:
+    return {re.sub(r"\s+", " ", clean(value)).strip().lower(): idx
+            for idx, value in enumerate(row) if value not in (None, "")}
+
+
+def _cost_header_index(headers: dict[str, int], includes: tuple[str, ...], excludes: tuple[str, ...] = ()) -> int | None:
+    return next((index for name, index in headers.items()
+                 if all(term in name for term in includes) and not any(term in name for term in excludes)), None)
+
+
+def _cost_sheet_header(sheet, required: tuple[str, ...], max_rows: int = 20):
+    for row_index in range(1, min(sheet.max_row, max_rows) + 1):
+        headers = _cost_header_map([cell.value for cell in sheet[row_index]])
+        joined = " ".join(headers)
+        if all(term in joined for term in required):
+            return row_index, headers
+    return None, {}
+
+
+def _cost_part_key(con: sqlite3.Connection, part_number: str, drawing_number: str, description: str) -> str:
+    for candidate in (part_number, drawing_number):
+        candidate = clean(candidate).upper()
+        if not candidate:
+            continue
+        row = con.execute("""SELECT key FROM parts WHERE upper(key)=? OR upper(part_number)=?
+                             OR upper(g_number)=? ORDER BY CASE WHEN upper(key)=? THEN 0 ELSE 1 END LIMIT 1""",
+                          (candidate, candidate, candidate, candidate)).fetchone()
+        if row:
+            return row["key"]
+    return part_key(drawing_number or part_number, description)
+
+
+def parse_cost_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
+    formula_wb = openpyxl.load_workbook(path, data_only=False)
+    values_wb = openpyxl.load_workbook(path, data_only=True)
+    parsed = {"parts": [], "kits": [], "assemblies": []}
+    try:
+        if "Master" not in formula_wb.sheetnames:
+            raise ValueError("Cost workbook has no Master sheet.")
+        formula_sheet, values_sheet = formula_wb["Master"], values_wb["Master"]
+        header_row, headers = _cost_sheet_header(formula_sheet, ("part number", "drawing number"), 20)
+        if header_row is None:
+            raise ValueError("Master sheet has no Part Number / Drawing Number header.")
+
+        def col(*terms, exclude=()):
+            return _cost_header_index(headers, tuple(term.lower() for term in terms),
+                                      tuple(term.lower() for term in exclude))
+
+        part_col = col("part number")
+        drawing_col = col("drawing number")
+        desc_col = col("description")
+        hs_col = col("hs code")
+        weight_col = col("weight", "kg")
+        classification_col = col("classification", exclude=("description",))
+        tool_col = col("tool cost", "cny")
+        moq_col = col("moq")
+        exw_col = col("exw china", "cny")
+        labour_col = col("labour china", "hours")
+        packaging_col = col("packaging", "usd")
+        po_col = col("pb po", "value", "usd")
+        landed_col = col("landed cost/unit", "usd", exclude=("total",))
+        total_landed_col = col("total landed cost/unit", "usd")
+        web_col = col("rrp web", "aud")
+
+        def value(row, index):
+            return row[index] if index is not None and index < len(row) else None
+
+        for row_index in range(header_row + 1, formula_sheet.max_row + 1):
+            cached_row = [cell.value for cell in values_sheet[row_index]]
+            part_number = clean(value(cached_row, part_col)).upper()
+            drawing_number = clean(value(cached_row, drawing_col)).upper()
+            if not part_number and not drawing_number:
+                continue
+            description = clean(value(cached_row, desc_col))
+            key = _cost_part_key(con, part_number, drawing_number, description)
+            po_formula = formula_sheet.cell(row_index, (po_col or 0) + 1).value if po_col is not None else None
+            landed_formula = formula_sheet.cell(row_index, (landed_col or 0) + 1).value \
+                if landed_col is not None else None
+            total_formula = formula_sheet.cell(row_index, (total_landed_col or 0) + 1).value \
+                if total_landed_col is not None else None
+            formula_text = clean(total_formula).upper()
+            parsed["parts"].append({
+                "key": key, "part_number": drawing_number or part_number, "g_number": part_number,
+                "description": description, "classification": clean(value(cached_row, classification_col)),
+                "hs_code": clean(value(cached_row, hs_col)),
+                "weight_kg": number(value(cached_row, weight_col)),
+                "exw_cny": number(value(cached_row, exw_col)), "tool_cny": number(value(cached_row, tool_col)),
+                "moq": number(value(cached_row, moq_col)), "labour_hours": number(value(cached_row, labour_col)),
+                "packaging_usd": number(value(cached_row, packaging_col)),
+                "po_value_usd_override": number(value(cached_row, po_col))
+                if not (isinstance(po_formula, str) and po_formula.startswith("=")) else None,
+                "landed_checkpoint_usd_override": number(value(cached_row, landed_col))
+                if not (isinstance(landed_formula, str) and landed_formula.startswith("=")) else None,
+                "landed_usd_override": number(value(cached_row, total_landed_col))
+                if not (isinstance(total_formula, str) and total_formula.startswith("=")) else None,
+                "duty_exempt": int(bool(formula_text.startswith("=") and "DUTY" not in formula_text)),
+                "web_rrp_aud": number(value(cached_row, web_col)),
+            })
+
+        if "Kits_Sell" in formula_wb.sheetnames:
+            sheet, value_sheet = formula_wb["Kits_Sell"], values_wb["Kits_Sell"]
+            row_no, heads = _cost_sheet_header(sheet, ("part number", "labour", "rrp"), 20)
+            if row_no:
+                part_idx = _cost_header_index(heads, ("part number",))
+                name_idx = _cost_header_index(heads, ("description",))
+                labor_idx = _cost_header_index(heads, ("labour", "packaging", "cny"))
+                web_idx = _cost_header_index(heads, ("rrp", "aud"), ("landed", "retained", "tier"))
+                landed_usd_idx = _cost_header_index(heads, ("total landed", "cost", "usd"))
+                landed_aud_idx = _cost_header_index(heads, ("landed total", "cost", "kit", "aud"))
+                for row_index in range(row_no + 1, sheet.max_row + 1):
+                    row = [cell.value for cell in value_sheet[row_index]]
+                    code = clean(value(row, part_idx)).upper()
+                    if not code.startswith("KIT-"):
+                        continue
+                    landed_usd = number(value(row, landed_usd_idx))
+                    landed_aud = number(value(row, landed_aud_idx))
+                    parsed["kits"].append({"code": code, "name": clean(value(row, name_idx)) or code,
+                                           "labour_cny": number(value(row, labor_idx)),
+                                           "reference_landed_usd": landed_usd if landed_usd is not None else
+                                           landed_aud * COST_FX_DEFAULTS["AUD"] if landed_aud is not None else None,
+                                           "web_rrp_aud": number(value(row, web_idx))})
+
+        if "Assembly_Sell" in formula_wb.sheetnames:
+            sheet, value_sheet = formula_wb["Assembly_Sell"], values_wb["Assembly_Sell"]
+            row_no, heads = _cost_sheet_header(sheet, ("part number", "description", "landed"), 20)
+            if row_no:
+                part_idx = _cost_header_index(heads, ("part number",))
+                draw_idx = _cost_header_index(heads, ("drawing number",))
+                name_idx = _cost_header_index(heads, ("description",), ("classification",))
+                hs_idx = _cost_header_index(heads, ("hs code",))
+                weight_idx = _cost_header_index(heads, ("weight", "kg"))
+                landed_idx = _cost_header_index(heads, ("total landed cost/unit", "usd"))
+                web_idx = _cost_header_index(heads, ("rrp web", "aud"))
+                for row_index in range(row_no + 1, sheet.max_row + 1):
+                    row = [cell.value for cell in value_sheet[row_index]]
+                    code = clean(value(row, part_idx)).upper()
+                    if not code or code.startswith("KIT-"):
+                        continue
+                    parsed["assemblies"].append({
+                        "code": code, "name": clean(value(row, name_idx)) or code,
+                        "drawing_ref": clean(value(row, draw_idx)),
+                        "hs_code": clean(value(row, hs_idx)),
+                        "weight_kg": number(value(row, weight_idx)),
+                        "reference_landed_usd": number(value(row, landed_idx)),
+                        "web_rrp_aud": number(value(row, web_idx)),
+                    })
+    finally:
+        formula_wb.close()
+        values_wb.close()
+    return parsed
+
+
+def _cost_change(existing: dict | None, incoming: dict, fields: tuple[str, ...]) -> list[str]:
+    if not existing:
+        return list(fields)
+    changed = []
+    for field in fields:
+        old, new = existing.get(field), incoming.get(field)
+        if isinstance(old, (float, int)) or isinstance(new, (float, int)):
+            old_num, new_num = number(old), number(new)
+            equal = old_num == new_num or (old_num is not None and new_num is not None and
+                                           math.isclose(old_num, new_num, rel_tol=0, abs_tol=1e-9))
+        else:
+            equal = clean(old) == clean(new)
+        if not equal:
+            changed.append(field)
+    return changed
+
+
+def preview_cost_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
+    parsed = parse_cost_workbook(path, con)
+    part_fields = ("part_number", "g_number", "description", "classification", "hs_code", "weight_kg",
+                   "exw_cny", "tool_cny", "moq", "labour_hours", "packaging_usd", "po_value_usd_override",
+                   "landed_checkpoint_usd_override", "landed_usd_override", "duty_exempt", "web_rrp_aud")
+    assembly_fields = ("name", "drawing_ref", "hs_code", "weight_kg", "reference_landed_usd", "web_rrp_aud")
+    kit_fields = ("name", "labour_cny", "reference_landed_usd", "web_rrp_aud")
+    changes = {"parts": [], "assemblies": [], "kits": []}
+    for part in parsed["parts"]:
+        row = con.execute("SELECT * FROM parts WHERE key=?", (part["key"],)).fetchone()
+        diff = _cost_change(dict(row) if row else None, part, part_fields)
+        if diff:
+            changes["parts"].append({"key": part["key"], "fields": diff, "added": row is None})
+    for group in ("assemblies", "kits"):
+        for item in parsed[group]:
+            code = item["code"]
+            row = con.execute("SELECT * FROM assemblies WHERE code=?", (code,)).fetchone()
+            diff = _cost_change(dict(row) if row else None, item, assembly_fields if group == "assemblies" else kit_fields)
+            if diff or (row and group == "kits" and clean(row["type"]).upper() != "KIT"):
+                changes[group].append({"code": code, "fields": diff, "added": row is None})
+    preview_id = uuid.uuid4().hex
+    counts = {"parts": len(changes["parts"]), "assemblies": len(changes["assemblies"]),
+              "kits": len(changes["kits"]), "master_rows": len(parsed["parts"]),
+              "changed": sum(len(value) for value in changes.values())}
+    PREVIEWS[preview_id] = {"path": str(path), "parsed": parsed, "mode": "cost_workbook",
+                            "counts": counts, "changes": changes}
+    return {"preview_id": preview_id, "mode": "cost_workbook", "filename": Path(path).name,
+            "counts": counts, "changes": changes}
+
+
+def commit_cost_workbook(preview_id: str, con: sqlite3.Connection) -> dict:
+    pending = PREVIEWS.get(preview_id)
+    if not pending or pending.get("mode") != "cost_workbook":
+        raise ValueError("Cost workbook preview has expired; upload the file again.")
+    parsed = pending["parsed"]
+    if Path(pending["path"]).is_file():
+        RAW.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(pending["path"], RAW / f"{datetime.now():%Y%m%d-%H%M%S}_{Path(pending['path']).name}")
+    part_fields = ("part_number", "g_number", "description", "classification", "hs_code", "weight_kg",
+                   "exw_cny", "tool_cny", "moq", "labour_hours", "packaging_usd", "po_value_usd_override",
+                   "landed_checkpoint_usd_override", "landed_usd_override", "duty_exempt", "web_rrp_aud")
+    for part in parsed["parts"]:
+        if not part["key"]:
+            continue
+        cols = ("key",) + part_fields + ("updated",)
+        values = [part["key"], *(part[field] for field in part_fields), now()]
+        updates = ",".join(f"{field}=excluded.{field}" for field in part_fields
+                           if field not in ("part_number", "g_number", "description", "classification", "hs_code"))
+        con.execute(f"""INSERT INTO parts({','.join(cols)}) VALUES({','.join('?' for _ in cols)})
+            ON CONFLICT(key) DO UPDATE SET
+            part_number=COALESCE(NULLIF(excluded.part_number,''),parts.part_number),
+            g_number=COALESCE(NULLIF(excluded.g_number,''),parts.g_number),
+            description=COALESCE(NULLIF(excluded.description,''),parts.description),
+            classification=COALESCE(NULLIF(excluded.classification,''),parts.classification),
+            hs_code=COALESCE(NULLIF(excluded.hs_code,''),parts.hs_code),{updates},updated=excluded.updated""",
+                    values)
+    for group in ("assemblies", "kits"):
+        for item in parsed[group]:
+            code = item["code"]
+            kind = "KIT" if group == "kits" else "ASSEMBLY"
+            if group == "kits":
+                con.execute("""INSERT INTO assemblies(code,name,type,labour_cny,reference_landed_usd,web_rrp_aud)
+                    VALUES(?,?,'KIT',?,?,?) ON CONFLICT(code) DO UPDATE SET
+                    name=COALESCE(NULLIF(excluded.name,''),assemblies.name),type='KIT',
+                    labour_cny=excluded.labour_cny,reference_landed_usd=excluded.reference_landed_usd,
+                    web_rrp_aud=excluded.web_rrp_aud""",
+                            (code, item["name"], item.get("labour_cny"), item.get("reference_landed_usd"),
+                             item.get("web_rrp_aud")))
+            else:
+                con.execute("""INSERT INTO assemblies(code,name,type,drawing_ref,hs_code,weight_kg,
+                    reference_landed_usd,web_rrp_aud) VALUES(?,?,?,?,?,?,?,?)
+                    ON CONFLICT(code) DO UPDATE SET name=COALESCE(NULLIF(excluded.name,''),assemblies.name),
+                    drawing_ref=COALESCE(NULLIF(excluded.drawing_ref,''),assemblies.drawing_ref),
+                    hs_code=COALESCE(NULLIF(excluded.hs_code,''),assemblies.hs_code),
+                    weight_kg=excluded.weight_kg,reference_landed_usd=excluded.reference_landed_usd,
+                    web_rrp_aud=excluded.web_rrp_aud""",
+                            (code, item["name"], kind, item.get("drawing_ref"), item.get("hs_code"),
+                             item.get("weight_kg"), item.get("reference_landed_usd"), item.get("web_rrp_aud")))
+    con.commit()
+    PREVIEWS.pop(preview_id, None)
+    return {"ok": True, "counts": pending["counts"]}
 
 
 def fusion_compare(con: sqlite3.Connection, code: str, filename: str, content: bytes) -> list[dict]:
@@ -1948,6 +2522,413 @@ def update_drawing_pdf(con: sqlite3.Connection, code: str, file_id: int, revisio
         document.close()
 
 
+def watch_paths(con: sqlite3.Connection) -> tuple[Path, Path]:
+    values = {row["key"]: row["value"] for row in con.execute(
+        "SELECT key,value FROM settings WHERE key IN ('images_folder','drawings_folder')")}
+    return (Path(values.get("images_folder") or IMAGES_IN).expanduser(),
+            Path(values.get("drawings_folder") or DRAWINGS_IN).expanduser())
+
+
+def ensure_watch_folders(con: sqlite3.Connection) -> tuple[Path, Path]:
+    images_folder, drawings_folder = watch_paths(con)
+    images_folder.mkdir(parents=True, exist_ok=True)
+    drawings_folder.mkdir(parents=True, exist_ok=True)
+    return images_folder, drawings_folder
+
+
+def resolve_image_code(con: sqlite3.Connection, code: str) -> str | None:
+    value = clean(code).strip()
+    if not value:
+        return None
+    assembly = con.execute("SELECT code FROM assemblies WHERE upper(code)=upper(?)", (value,)).fetchone()
+    if assembly:
+        return assembly["code"]
+    part = con.execute("""SELECT key,g_number,part_number FROM parts
+                          WHERE upper(key)=upper(?) OR upper(g_number)=upper(?) OR upper(part_number)=upper(?)
+                          ORDER BY CASE WHEN upper(key)=upper(?) THEN 0 WHEN upper(g_number)=upper(?) THEN 1 ELSE 2 END
+                          LIMIT 1""", (value, value, value, value, value)).fetchone()
+    if not part:
+        return None
+    if part["g_number"] and part["g_number"].upper() == value.upper():
+        return part["g_number"]
+    return part["key"]
+
+
+def store_image(con: sqlite3.Connection, code: str, payload: bytes, extension: str, source: str,
+                source_mtime: float | None = None) -> str:
+    canonical = resolve_image_code(con, code)
+    if not canonical:
+        return "unmatched"
+    extension = extension.lower()
+    if extension == ".jpeg":
+        extension = ".jpg"
+    if extension not in (".png", ".jpg", ".webp"):
+        return "unmatched"
+    filename = re.sub(r"[^A-Za-z0-9_.-]+", "_", canonical) + extension
+    digest = hashlib.sha256(payload).hexdigest()
+    old = con.execute("SELECT * FROM images WHERE lower(code)=lower(?)", (canonical,)).fetchone()
+    if old and source_mtime is not None and old["mtime"] is not None and old["mtime"] > source_mtime:
+        return "unchanged"
+    if old and old["sha256"] == digest and (IMAGES / old["filename"]).is_file():
+        return "unchanged"
+    IMAGES.mkdir(parents=True, exist_ok=True)
+    (IMAGES / filename).write_bytes(payload)
+    con.execute("""INSERT INTO images(code,filename,sha256,source,ts,mtime) VALUES(?,?,?,?,?,?)
+        ON CONFLICT(code) DO UPDATE SET filename=excluded.filename,sha256=excluded.sha256,
+        source=excluded.source,ts=excluded.ts,mtime=excluded.mtime""",
+                (canonical, filename, digest, source, now(), source_mtime or datetime.now().timestamp()))
+    return "updated" if old else "added"
+
+
+def catalogue_image_candidates(path: str | Path) -> list[dict]:
+    module = _pymupdf()
+    document = module.open(path)
+    candidates = []
+    try:
+        for page in document:
+            match = re.search(r"\bPART\s*NO\.?\s*[:#]?\s*([A-Z0-9][A-Z0-9._/-]*)",
+                              page.get_text(), re.IGNORECASE)
+            if not match:
+                continue
+            code = match.group(1).rstrip(".,;:")
+            chosen = None
+            for image in page.get_images(full=True):
+                xref = int(image[0])
+                if not xref:
+                    continue
+                try:
+                    if any(rect.y0 < 200 for rect in page.get_image_rects(xref)):
+                        chosen = document.extract_image(xref)
+                        break
+                except Exception:
+                    continue
+            candidates.append({"code": code, "payload": chosen["image"] if chosen else None,
+                               "extension": "." + chosen["ext"] if chosen else "",
+                               "reason": "" if chosen else "No image appears above the 200 pt page position."})
+    finally:
+        document.close()
+    return candidates
+
+
+def extract_catalogue_images(path: str | Path, con: sqlite3.Connection, source: str = "catalogue") -> dict:
+    result = {"added": 0, "updated": 0, "unchanged": 0, "unmatched": 0}
+    source_mtime = Path(path).stat().st_mtime
+    for candidate in catalogue_image_candidates(path):
+        if not candidate["payload"]:
+            result["unmatched"] += 1
+            continue
+        status = store_image(con, candidate["code"], candidate["payload"], candidate["extension"],
+                             source, source_mtime)
+        result[status if status in result else "unmatched"] += 1
+    con.commit()
+    return result
+
+
+def preview_image_upload(name: str, content: bytes, con: sqlite3.Connection) -> dict:
+    suffix = Path(name).suffix.lower()
+    images = []
+    if suffix == ".pdf":
+        temp_pdf = DATA / f".catalogue_{uuid.uuid4().hex}.pdf"
+        try:
+            temp_pdf.write_bytes(content)
+            images = catalogue_image_candidates(temp_pdf)
+        finally:
+            temp_pdf.unlink(missing_ok=True)
+    elif suffix == ".zip":
+        expanded = 0
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            for info in archive.infolist():
+                extension = Path(info.filename).suffix.lower()
+                if info.is_dir() or extension not in (".png", ".jpg", ".jpeg", ".webp"):
+                    continue
+                expanded += info.file_size
+                if expanded > MAX_UPLOAD or info.file_size > MAX_UPLOAD:
+                    raise ValueError("Image archive expands beyond the upload limit.")
+                image_name = Path(info.filename).name
+                images.append({"code": Path(image_name).stem, "payload": archive.read(info),
+                               "extension": extension, "reason": ""})
+    elif suffix in (".png", ".jpg", ".jpeg", ".webp"):
+        images.append({"code": Path(name).stem, "payload": content, "extension": suffix, "reason": ""})
+    else:
+        raise ValueError("Choose a catalogue PDF, image ZIP, or named image.")
+
+    matched, unmatched, pending = [], [], []
+    for candidate in images:
+        canonical = resolve_image_code(con, candidate["code"])
+        if not canonical:
+            unmatched.append({"code": candidate["code"], "reason": "No matching part, kit or assembly."})
+            continue
+        if not candidate["payload"]:
+            unmatched.append({"code": candidate["code"], "reason": candidate["reason"] or "No image was extracted."})
+            continue
+        candidate = {**candidate, "canonical": canonical}
+        pending.append(candidate)
+        matched.append({"code": canonical, "source_code": candidate["code"]})
+    token = uuid.uuid4().hex
+    PREVIEWS[token] = {"mode": "images", "name": name, "images": pending}
+    return {"preview_id": token, "filename": name, "matched": matched, "unmatched": unmatched}
+
+
+def commit_image_upload(preview_id: str, con: sqlite3.Connection) -> dict:
+    pending = PREVIEWS.get(preview_id)
+    if not pending or pending.get("mode") != "images":
+        raise ValueError("Image preview has expired; upload the file again.")
+    counts = {"added": 0, "updated": 0, "unchanged": 0, "unmatched": 0}
+    for image in pending["images"]:
+        status = store_image(con, image["canonical"], image["payload"], image["extension"],
+                             f"upload:{pending['name']}")
+        counts[status if status in counts else "unmatched"] += 1
+    con.commit()
+    PREVIEWS.pop(preview_id, None)
+    return counts
+
+
+def _filename_code(value: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", value.lower())
+
+
+def match_watched_assembly(con: sqlite3.Connection, path: Path) -> str | None:
+    stem = path.stem
+    mapping = con.execute("SELECT assembly_code FROM folder_mappings WHERE lower(stem)=lower(?)",
+                          (stem,)).fetchone()
+    if mapping and con.execute("SELECT 1 FROM assemblies WHERE code=?", (mapping["assembly_code"],)).fetchone():
+        return mapping["assembly_code"]
+    filename = _filename_code(stem)
+    candidates = []
+    for row in con.execute("SELECT code,drawing_ref FROM assemblies WHERE active=1"):
+        for token in (clean(row["code"]), clean(row["drawing_ref"])):
+            normalized = _filename_code(token)
+            if normalized and normalized in filename:
+                candidates.append((len(normalized), row["code"]))
+    return max(candidates)[1] if candidates else None
+
+
+def _attach_watched_file(con: sqlite3.Connection, code: str, path: Path, digest: str) -> str:
+    suffix = path.suffix.lower()
+    name = path.name.lower()
+    kind = "PRODUCTION PACK" if "pack" in name or suffix in (".xlsx", ".xlsm", ".docx") else "DRAWING"
+    latest = latest_file_revision(con, code, kind)
+    if latest and latest.get("sha256") == digest:
+        return "unchanged"
+    folder = FILES / re.sub(r"[^A-Za-z0-9_.-]", "_", code)
+    folder.mkdir(parents=True, exist_ok=True)
+    filename = path.name
+    stored = folder / f"{uuid.uuid4().hex[:8]}_{filename}"
+    shutil.copy2(path, stored)
+    revision = ""
+    rev_match = re.search(r"\bREV(?:ISION)?\s*[-_ ]*([A-Z]{1,3}|\d{1,3})\b", path.stem, re.I)
+    if rev_match:
+        revision = rev_match.group(1).upper()
+    cursor = con.execute("""INSERT INTO files(assembly_code,kind,filename,stored_path,revision,uploaded,sha256)
+        VALUES(?,?,?,?,?,?,?)""", (code, kind, filename, str(stored.relative_to(DATA)), revision, now(), digest))
+    if kind == "DRAWING":
+        row = dict(con.execute("SELECT * FROM files WHERE id=?", (cursor.lastrowid,)).fetchone())
+        detected = _drawing_revision(row)
+        if detected:
+            con.execute("UPDATE files SET revision=? WHERE id=?", (detected, cursor.lastrowid))
+    return "attached"
+
+
+def unmatched_folder_files(con: sqlite3.Connection) -> list[dict]:
+    rows = []
+    for row in con.execute("SELECT path,result FROM folder_scan ORDER BY path"):
+        try:
+            result = json.loads(row["result"] or "{}")
+        except ValueError:
+            result = {}
+        if result.get("unmatched"):
+            rows.append({"path": row["path"], "filename": Path(row["path"]).name,
+                         "message": result.get("message", "No matching product found")})
+    return rows
+
+
+def scan_watched_folders(con: sqlite3.Connection) -> dict:
+    images_folder, drawings_folder = ensure_watch_folders(con)
+    counts = {"new_images": 0, "updated_images": 0, "drawings_attached": 0,
+              "unmatched": 0, "skipped": 0, "errors": []}
+    image_extensions = {".png", ".jpg", ".jpeg", ".webp"}
+
+    def record(path: Path, size: int, mtime: float, digest: str, result: dict) -> None:
+        con.execute("""INSERT INTO folder_scan(path,size,mtime,sha256,result,scanned) VALUES(?,?,?,?,?,?)
+            ON CONFLICT(path) DO UPDATE SET size=excluded.size,mtime=excluded.mtime,
+            sha256=excluded.sha256,result=excluded.result,scanned=excluded.scanned""",
+                    (str(path.resolve()), size, mtime, digest, json.dumps(result), now()))
+
+    for path in sorted(images_folder.rglob("*")):
+        if not path.is_file() or path.suffix.lower() not in image_extensions | {".pdf"}:
+            continue
+        try:
+            stat = path.stat()
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError as exc:
+            counts["errors"].append(f"{path}: {exc}")
+            continue
+        scan_path = str(path.resolve())
+        old = con.execute("SELECT sha256 FROM folder_scan WHERE path=?", (scan_path,)).fetchone()
+        if old and old["sha256"] == digest:
+            counts["skipped"] += 1
+            continue
+        result = {"unmatched": False, "message": ""}
+        if path.suffix.lower() == ".pdf":
+            try:
+                image_result = extract_catalogue_images(path, con, f"catalogue:{path.name}")
+                counts["new_images"] += image_result["added"]
+                counts["updated_images"] += image_result["updated"]
+                counts["unmatched"] += image_result["unmatched"]
+                result.update(image_result=image_result,
+                              unmatched=bool(image_result["unmatched"]),
+                              message=f"{image_result['unmatched']} catalogue page(s) had no matching image")
+            except Exception as exc:
+                counts["errors"].append(str(exc))
+                result.update(unmatched=True, message=str(exc))
+        else:
+            code = resolve_image_code(con, path.stem)
+            status = store_image(con, code or path.stem, path.read_bytes(), path.suffix, f"folder:{path}",
+                                 stat.st_mtime)
+            if status == "added":
+                counts["new_images"] += 1
+            elif status == "updated":
+                counts["updated_images"] += 1
+            elif status == "unmatched":
+                counts["unmatched"] += 1
+                result.update(unmatched=True, message=f"No product matches {path.name}")
+        record(path, stat.st_size, stat.st_mtime, digest, result)
+
+    for path in sorted(drawings_folder.rglob("*")):
+        if not path.is_file() or path.suffix.lower() not in (".pdf", ".xlsx", ".xlsm", ".docx"):
+            continue
+        try:
+            stat = path.stat()
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError as exc:
+            counts["errors"].append(f"{path}: {exc}")
+            continue
+        scan_path = str(path.resolve())
+        old = con.execute("SELECT sha256 FROM folder_scan WHERE path=?", (scan_path,)).fetchone()
+        if old and old["sha256"] == digest:
+            counts["skipped"] += 1
+            continue
+        code = match_watched_assembly(con, path)
+        result = {"unmatched": False, "message": ""}
+        if not code:
+            counts["unmatched"] += 1
+            result.update(unmatched=True, message="Choose the assembly for this file.")
+        else:
+            try:
+                status = _attach_watched_file(con, code, path, digest)
+                if status == "attached":
+                    counts["drawings_attached"] += 1
+                result.update(assembly_code=code, status=status)
+            except Exception as exc:
+                counts["errors"].append(f"{path}: {exc}")
+                result.update(unmatched=True, message=str(exc))
+        record(path, stat.st_size, stat.st_mtime, digest, result)
+    con.commit()
+    counts["unmatched_files"] = unmatched_folder_files(con)
+    return counts
+
+
+def copy_data_folder(destination: str | Path) -> None:
+    target = Path(destination).expanduser().resolve()
+    source = DATA.resolve()
+    if target == source or source in target.parents:
+        raise ValueError("Choose a different data folder outside the current data folder.")
+    target.mkdir(parents=True, exist_ok=True)
+    if DB_PATH.is_file():
+        source_db = db()
+        target_db = sqlite3.connect(target / "assemblies.db", timeout=10)
+        try:
+            source_db.backup(target_db)
+        finally:
+            target_db.close()
+            source_db.close()
+    for folder_name in ("raw", "files", "exports", "images", "images_in", "drawings_in"):
+        origin = source / folder_name
+        if origin.is_dir():
+            shutil.copytree(origin, target / folder_name, dirs_exist_ok=True)
+
+
+def write_data_dir_config(destination: str | Path, copy_current: bool = False) -> str:
+    target = Path(destination).expanduser().resolve()
+    if copy_current:
+        copy_data_folder(target)
+    try:
+        config = json.loads(CONFIG_PATH.read_text(encoding="utf-8")) if CONFIG_PATH.exists() else {}
+    except (OSError, ValueError):
+        config = {}
+    config["data_dir"] = str(target)
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    temporary = CONFIG_PATH.with_suffix(".tmp")
+    temporary.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(CONFIG_PATH)
+    return str(target)
+
+
+def part_where_used_costs(con: sqlite3.Connection, key: str, destination: str = "AU") -> list[dict]:
+    usages = []
+    for assembly in con.execute("SELECT code,name,type FROM assemblies WHERE active=1 ORDER BY code"):
+        code = assembly["code"]
+        try:
+            lines = explode_bom(con, code)
+        except ValueError:
+            continue
+        quantity = sum(number(line.get("qty"), 0) or 0 for line in lines if line.get("part_key") == key)
+        if not quantity:
+            continue
+        scope = "kit" if clean(assembly["type"]).upper() == "KIT" else "assembly"
+        try:
+            result = evaluate_cost_product(con, code, scope, destination)
+            usages.append({"code": code, "name": assembly["name"], "quantity": quantity,
+                           "landed_usd": result.get("landed_usd"), "unpriced": result.get("unpriced"),
+                           "missing_reason": result.get("missing_reason")})
+        except ValueError as exc:
+            usages.append({"code": code, "name": assembly["name"], "quantity": quantity,
+                           "landed_usd": None, "unpriced": True, "missing_reason": str(exc)})
+    return usages
+
+
+def cost_dashboard_rows(con: sqlite3.Connection, kind: str, destination: str,
+                        below_target: bool = False, unpriced_only: bool = False) -> list[dict]:
+    kind = kind.lower()
+    if kind == "part":
+        products = dict_rows(con.execute(
+            "SELECT key AS code,part_number,description,classification,supplier FROM parts ORDER BY key"))
+        scope = "part"
+    else:
+        type_filter = "type='KIT'" if kind == "kit" else "type!='KIT'"
+        products = dict_rows(con.execute(
+            f"SELECT code,name,type AS classification,'' AS supplier FROM assemblies WHERE {type_filter} ORDER BY code"))
+        scope = kind
+    rows = []
+    for product in products:
+        try:
+            result = evaluate_cost_product(con, product["code"], scope, destination)
+        except ValueError as exc:
+            result = {"po_value_usd": None, "landed_usd": None, "landed_aud": None, "rrp_aud": None,
+                      "web_rrp_aud": None, "web": {"margin_pct": None, "below_target": False},
+                      "tier1": {"margin_pct": None, "below_target": False},
+                      "tier2": {"margin_pct": None, "below_target": False}, "unpriced": True,
+                      "missing_reason": str(exc), "blocks": []}
+        below = any((result.get(key) or {}).get("below_target") for key in ("web", "tier1", "tier2"))
+        if below_target and not below:
+            continue
+        if unpriced_only and not result.get("unpriced"):
+            continue
+        rows.append({"code": product["code"], "description": product.get("description") or product.get("name") or "",
+                     "classification": product.get("classification") or "",
+                     "supplier": product.get("supplier") or "", "po_value_usd": result.get("po_value_usd"),
+                     "landed_usd": result.get("landed_usd"), "landed_aud": result.get("landed_aud"),
+                     "rrp_aud": result.get("rrp_aud"), "web_rrp_aud": result.get("web_rrp_aud"),
+                     "retained_margin_pct": (result.get("web") or {}).get("margin_pct"),
+                     "tier1_margin_pct": (result.get("tier1") or {}).get("margin_pct"),
+                     "tier2_margin_pct": (result.get("tier2") or {}).get("margin_pct"),
+                     "below_target": below, "unpriced": bool(result.get("unpriced")),
+                     "missing_reason": result.get("missing_reason") or "",
+                     "contributions": [block.get("contribution", 0) for block in result.get("blocks", [])],
+                     "image_code": product["code"]})
+    return rows
+
+
 def _api_json(handler: BaseHTTPRequestHandler, obj, status=200) -> None:
     payload = json.dumps(obj, ensure_ascii=False, default=str).encode()
     handler.send_response(status)
@@ -1991,20 +2972,27 @@ HTML = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px system-ui,Segoe UI,sans-serif}header{background:var(--panel);border-bottom:1px solid var(--edge);padding:12px 22px;display:flex;align-items:center;gap:14px;position:sticky;top:0;z-index:5}header img{width:42px;height:42px;object-fit:contain}header h1{font-size:18px;margin:0}header small{color:var(--muted)}header .spacer{flex:1}button,input,select,textarea{font:inherit;color:inherit}button{cursor:pointer;border:1px solid var(--edge);background:var(--panel);border-radius:6px;padding:7px 10px}button:hover,.tab:hover{border-color:var(--blue);color:var(--blue)}button.primary{background:var(--blue);border-color:var(--blue);color:white}.layout{display:flex;min-height:calc(100vh - 67px)}nav{width:190px;padding:16px 10px;background:var(--panel);border-right:1px solid var(--edge)}.tab{display:block;width:100%;text-align:left;border:0;background:transparent;padding:11px;border-radius:6px;color:var(--muted);font-weight:650}.tab.active{background:var(--hover);color:var(--blue)}main{flex:1;padding:24px;max-width:1500px;margin:auto;width:100%}.toolbar{display:flex;gap:9px;flex-wrap:wrap;align-items:center;margin:12px 0}.card{background:var(--panel);border:1px solid var(--edge);border-radius:9px;padding:16px;margin:12px 0;box-shadow:0 2px 8px #1736530a}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px}.tile{position:relative;border:1px solid var(--edge);background:var(--panel);border-radius:9px;padding:15px}.tile h3{margin:0 0 5px;color:var(--blue)}.tile .qty{display:flex;align-items:center;gap:8px;margin-top:12px}.qty input{width:60px;text-align:center}.field{border:1px solid var(--edge);border-radius:5px;background:var(--panel);padding:7px}.field.sm{width:90px}input[type=number]{max-width:120px}table{width:100%;border-collapse:collapse;background:var(--panel);font-size:13px}th,td{padding:8px;border-bottom:1px solid var(--edge);text-align:left;vertical-align:top}th{color:var(--muted);font-size:11px;text-transform:uppercase;position:sticky;top:0;background:var(--panel)}.scroll{overflow:auto;max-height:65vh}.muted{color:var(--muted)}.money{font-variant-numeric:tabular-nums}.section{color:var(--blue);font-weight:700;padding-top:18px}.alert{border-left:4px solid #c67b20;background:#fff6e8;padding:10px;margin:10px 0}.split{display:grid;grid-template-columns:1fr 1fr;gap:16px}.pill{border-radius:99px;background:var(--hover);padding:3px 8px;font-size:11px}.actions{display:flex;gap:6px;flex-wrap:wrap}.preview label{display:flex;gap:8px;padding:6px;border-bottom:1px solid var(--edge)}textarea{min-height:70px;width:100%}.hide{display:none}.tabs{display:flex;gap:4px;flex-wrap:wrap}.hint{font-size:12px;color:var(--muted)}a{color:var(--blue)}@media(max-width:700px){.layout{display:block}nav{width:auto;display:flex;overflow:auto;border-right:0;border-bottom:1px solid var(--edge)}nav .tab{width:auto;white-space:nowrap}main{padding:14px}.split{grid-template-columns:1fr}}
 @media print{header,nav,.toolbar,.actions,button{display:none!important}.layout{display:block}main{padding:0;max-width:none}.card{box-shadow:none}}
 .status-pill{border-radius:99px;padding:3px 9px;font-weight:700}.status-green{background:#d9f3df;color:#17652a}.status-red{background:#fde2e2;color:#9b2020}.status-amber{background:#fff1cc;color:#865c00}.status-info{background:#e2edf8;color:#24547a}button[data-severity=red]{background:#fde2e2;color:#9b2020}button[data-severity=amber]{background:#fff1cc;color:#865c00}button[data-severity=info]{background:#e2edf8;color:#24547a}.finding-line{outline:3px solid #db9c25;background:#fff7dc}.print-header{display:none}@media print{.print-header{display:block;font-weight:700;margin:8px 0}}
+.cost-top{display:flex;align-items:flex-start;gap:14px;flex-wrap:wrap}.cost-picker{flex:1;min-width:280px}.cost-product-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;max-height:210px;overflow:auto;margin-top:8px}.cost-product{display:flex;align-items:center;gap:8px;text-align:left;min-height:58px}.cost-product img,.cost-thumb{width:42px;height:42px;object-fit:contain;border-radius:5px;background:var(--bg)}.cost-product img:not([src]),.cost-thumb:not([src]){display:none}.cost-flow-layout{display:grid;grid-template-columns:minmax(0,2fr) minmax(270px,1fr);gap:14px;align-items:start}.flow-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(205px,1fr));gap:12px}.flow-card{position:relative;min-width:0;border:1px solid var(--edge);border-radius:9px;padding:12px;background:var(--panel);box-shadow:0 2px 8px #1736530a}.flow-card:not(:nth-child(4n)):after{content:"→";position:absolute;right:-12px;top:44%;z-index:2;color:var(--blue);font-weight:800}.flow-card.disabled{opacity:.55}.flow-head{display:flex;align-items:center;gap:7px}.flow-handle{cursor:grab;color:var(--muted)}.flow-head strong{flex:1}.flow-rate{display:flex;gap:6px;align-items:center;margin:10px 0}.flow-rate input{width:94px}.flow-value{font-variant-numeric:tabular-nums;font-weight:700}.contribution-chip{display:inline-block;border-radius:99px;background:var(--hover);padding:3px 8px;font-size:11px}.cost-side{position:sticky;top:84px}.contribution-bar{display:flex;height:18px;overflow:hidden;border-radius:99px;background:var(--edge);margin:10px 0}.contribution-bar span{min-width:2px}.margin-chip{display:inline-block;border-radius:99px;padding:3px 8px;margin:2px;font-size:11px;background:#d9f3df;color:#17652a}.margin-chip.below{background:#fde2e2;color:#9b2020}.cost-dashboard-table td{vertical-align:middle}.cost-dashboard-table tr[data-action]{cursor:pointer}.cost-dashboard-table tr[data-action]:hover{background:var(--hover)}.sortable{cursor:pointer}.cost-dash-bar{display:flex;width:150px;height:12px;border-radius:99px;overflow:hidden;background:var(--edge)}.scope-tabs button.active,.destination-tabs button.active{background:var(--blue);color:#fff;border-color:var(--blue)}@media(max-width:900px){.cost-flow-layout{grid-template-columns:1fr}.cost-side{position:static}.flow-card:not(:nth-child(4n)):after{display:none}}
 </style></head><body><header><img src="/logo.png" alt=""><div><h1>PB Assembly Builder</h1><small>Local BOM purchasing · costing · revision control</small></div><span class="spacer"></span><button onclick="toggleTheme()">☼ Theme</button></header><div class="layout"><nav id="nav"></nav><main id="app">Loading…</main></div><script>
 const $=s=>document.querySelector(s), esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let tab='DASHBOARD',order=JSON.parse(localStorage.getItem('ab-order')||'{}'),currentAssembly='',previewId='',pricePreview='';
 async function api(path,opts={}){if(opts.method&&opts.method!=='GET')opts.headers={...opts.headers,'X-PB-App':'1'};const r=await fetch('/api/'+path,opts);let d;if((r.headers.get('content-type')||'').includes('json'))d=await r.json();else d=await r.blob();if(!r.ok)throw Error(d.error||r.statusText);return d}
 function json(method,obj){return {method,headers:{'Content-Type':'application/json','X-PB-App':'1'},body:JSON.stringify(obj)}}
-function nav(){const tabs=['DASHBOARD','ORDER','BOM-CHECK','ASSEMBLIES','PARTS','COSTING','DATA'];$('#nav').innerHTML=tabs.map(x=>`<button class="tab ${x===tab?'active':''}" data-action="go" data-tab="${x}">${x==='BOM-CHECK'?'BOM CHECK':x}</button>`).join('')}
+function nav(){const tabs=['DASHBOARD','COST-DASHBOARD','ORDER','BOM-CHECK','ASSEMBLIES','PARTS','COSTING','DATA'];$('#nav').innerHTML=tabs.map(x=>`<button class="tab ${x===tab?'active':''}" data-action="go" data-tab="${x}">${x==='BOM-CHECK'?'BOM CHECK':x==='COST-DASHBOARD'?'COST DASHBOARD':x}</button>`).join('')}
 function go(t){tab=t;nav();render().catch(error)}
 function error(e){$('#app').insertAdjacentHTML('afterbegin',`<div class="alert">${esc(e.message||e)}</div>`)}
 function toggleTheme(){document.documentElement.dataset.theme=document.documentElement.dataset.theme==='dark'?'':'dark';localStorage.setItem('ab-theme',document.documentElement.dataset.theme)}
 if(localStorage.getItem('ab-theme'))document.documentElement.dataset.theme=localStorage.getItem('ab-theme');
 function fmt(v){return v==null?'—':Number(v).toFixed(2)}
-async function render(){nav();if(tab==='DASHBOARD')return dashboardView();if(tab==='ORDER')return orderView();if(tab==='BOM-CHECK')return bomCheckView();if(tab==='ASSEMBLIES')return assemblyView();if(tab==='PARTS')return partsView();if(tab==='COSTING')return costingView();return dataView()}
+async function render(){nav();if(tab==='DASHBOARD')return dashboardView();if(tab==='COST-DASHBOARD')return costDashboardView();if(tab==='ORDER')return orderView();if(tab==='BOM-CHECK')return bomCheckView();if(tab==='ASSEMBLIES')return assemblyView();if(tab==='PARTS')return partsView();if(tab==='COSTING')return costingView();return dataView()}
 async function dashboardView(){const d=await api('dashboard');$('#app').innerHTML=`<h2>DASHBOARD</h2><div class="toolbar"><button data-action="open-bom-check">Open BOM Check</button></div><div class="scroll"><table><thead><tr><th>Assembly / Kit</th><th>BOM rev</th><th>Drawing rev</th><th>Production pack rev</th><th>Alignment</th><th>Pending changes</th><th>BOM Check</th><th>Missing prices</th><th>Last issued</th><th>Resend</th></tr></thead><tbody>${d.assemblies.map(a=>`<tr><td><button data-action="open-assembly" data-code="${esc(a.code)}">${esc(a.code)}</button><br>${esc(a.name||'')}</td><td>${esc(a.revision||'—')}</td><td>${esc(a.drawing_rev||'—')}</td><td>${esc(a.pack_rev||'—')}</td><td><span class="status-pill status-${a.status==='green'?'green':'red'}">${a.status==='cycle'?'CYCLE':a.status==='green'?'ALIGNED':'NOT ALIGNED'}</span></td><td>${a.pending.count?`<button data-action="filter-check" data-code="${esc(a.code)}">${a.pending.count} changes since Rev ${esc(a.pending.revision||'—')}</button>`:'None'}</td><td>${['red','amber','info'].map(level=>`<button data-action="filter-check" data-code="${esc(a.code)}" data-severity="${level}">${level}: ${a.checks[level]||0}</button>`).join(' ')}</td><td><button data-action="filter-check" data-code="${esc(a.code)}" data-check="missing_price">${a.missing_prices}</button></td><td>${a.last_issue?`Rev ${esc(a.last_issue.revision||'—')} · ${esc(a.last_issue.ts)} · ${esc(a.last_issue.recipient||'')}`:'Never issued'}</td><td>${a.resend_needed?'<span class="status-pill status-red">RESEND NEEDED</span>':'—'}</td></tr>`).join('')||'<tr><td colspan="10" class="muted">No active assemblies. Import a workbook in DATA.</td></tr>'}</tbody></table></div>`}
 async function bomCheckView(){const showAccepted=!!window.showAccepted,query=showAccepted?'?show_accepted=1':'',d=await api('bom-check'+query),findings=d.findings||[],codes=[...new Set(findings.map(x=>x.code))],checks=[...new Set(findings.map(x=>x.check))],severity=window.checkSeverity||'',check=window.checkType||'',code=window.checkCode||'';const visible=findings.filter(x=>(!severity||x.severity===severity)&&(!check||x.check===check)&&(!code||x.code===code));$('#app').innerHTML=`<h2>BOM Check</h2><div class="toolbar"><label>Assembly <select class="field" onchange="window.checkCode=this.value;bomCheckView()"><option value="">All</option>${codes.map(x=>`<option value="${esc(x)}" ${x===code?'selected':''}>${esc(x)}</option>`).join('')}</select></label><label>Severity <select class="field" onchange="window.checkSeverity=this.value;bomCheckView()"><option value="">All</option>${['red','amber','info'].map(x=>`<option ${x===severity?'selected':''}>${x}</option>`).join('')}</select></label><label>Check <select class="field" onchange="window.checkType=this.value;bomCheckView()"><option value="">All</option>${checks.map(x=>`<option value="${esc(x)}" ${x===check?'selected':''}>${esc(x.replaceAll('_',' '))}</option>`).join('')}</select></label><label><input type="checkbox" ${showAccepted?'checked':''} onchange="window.showAccepted=this.checked;bomCheckView()"> Show accepted</label></div><div class="scroll"><table><thead><tr><th>Severity</th><th>Assembly / item</th><th>Check</th><th>Finding</th><th>Action</th></tr></thead><tbody>${visible.map(f=>`<tr><td><span class="status-pill status-${f.severity}">${esc(f.severity)}</span></td><td><button data-action="finding-navigation" data-code="${esc(f.code)}" data-item="${esc(f.item)}" data-line-id="${f.line_id??''}" data-part-key="${esc(f.part_key||'')}">${esc(f.code)} · ${esc(f.item||'Assembly')}</button></td><td>${esc(f.check.replaceAll('_',' '))}</td><td>${esc(f.message)}</td><td>${f.ignored?`<button data-action="unaccept-finding" data-code="${esc(f.code)}" data-item="${esc(f.item)}" data-check="${esc(f.check)}" data-message="${esc(f.message)}">Unaccept</button>`:`<button data-action="accept-finding" data-code="${esc(f.code)}" data-item="${esc(f.item)}" data-check="${esc(f.check)}" data-message="${esc(f.message)}">Accept</button>`}</td></tr>`).join('')||'<tr><td colspan="5" class="muted">No findings match these filters.</td></tr>'}</tbody></table></div>`}
+async function bomCheckReviewView(){const showAccepted=!!window.showAccepted,query=showAccepted?'?show_accepted=1':'',data=await api('bom-check'+query),findings=(data.findings||[]).slice().sort((a,b)=>['red','amber','info'].indexOf(a.severity)-['red','amber','info'].indexOf(b.severity)||a.code.localeCompare(b.code)||String(a.item).localeCompare(String(b.item))),severity=window.checkSeverity||'',check=window.checkType||'',code=window.checkCode||'',codes=[...new Set(findings.map(row=>row.code))],checks=[...new Set(findings.map(row=>row.check))],visible=findings.filter(row=>(!severity||row.severity===severity)&&(!check||row.check===check)&&(!code||row.code===code));window.reviewFindings=visible;window.reviewIndex=Math.min(window.reviewIndex||0,Math.max(0,visible.length-1));const counts={red:findings.filter(row=>row.severity==='red').length,amber:findings.filter(row=>row.severity==='amber').length,info:findings.filter(row=>row.severity==='info').length};if(!visible.length){$('#app').innerHTML=`<h2>BOM Check · Review</h2><div class="toolbar"><span class="status-pill status-red">${counts.red} red</span><span class="status-pill status-amber">${counts.amber} amber</span><span class="status-pill status-info">${counts.info} info</span></div><div class="card"><h3>All clear</h3><p>No findings match the current filters.</p></div>`;return}const finding=visible[window.reviewIndex];let editor='';if(finding.line_id){const assembly=await api('assembly/'+encodeURIComponent(finding.code)),line=assembly.bom.find(row=>Number(row.id)===Number(finding.line_id));if(line)editor=`<div class="grid">${[['item','Item'],['qty','Qty'],['part_number_raw','Part number'],['description','Description'],['material','Material'],['section','Section']].map(([field,label])=>`<label>${label}<input class="field" data-review-field="${field}" data-table="bom_lines" data-rowid="${line.id}" value="${esc(line[field]??'')}"></label>`).join('')}</div>`}else if(finding.part_key){const partData=await api('part/'+encodeURIComponent(finding.part_key));editor=`<div class="grid">${[['part_number','Part number'],['g_number','G-Number'],['description','Description'],['material','Material'],['supplier','Supplier']].map(([field,label])=>`<label>${label}<input class="field" data-review-field="${field}" data-table="parts" data-rowid="${esc(finding.part_key)}" value="${esc(partData.part[field]??'')}"></label>`).join('')}</div>`}$('#app').innerHTML=`<h2>BOM Check · Review</h2><div class="toolbar"><label>Assembly <select class="field" data-action="review-filter-code"><option value="">All</option>${codes.map(value=>`<option value="${esc(value)}" ${value===code?'selected':''}>${esc(value)}</option>`).join('')}</select></label><label>Severity <select class="field" data-action="review-filter-severity"><option value="">All</option>${['red','amber','info'].map(value=>`<option value="${value}" ${value===severity?'selected':''}>${value}</option>`).join('')}</select></label><label>Check <select class="field" data-action="review-filter-check"><option value="">All</option>${checks.map(value=>`<option value="${esc(value)}" ${value===check?'selected':''}>${esc(value.replaceAll('_',' '))}</option>`).join('')}</select></label><label><input type="checkbox" data-action="review-show-accepted" ${showAccepted?'checked':''}> Show accepted</label><span class="status-pill status-red">${counts.red} red</span><span class="status-pill status-amber">${counts.amber} amber</span><span class="status-pill status-info">${counts.info} info</span></div><div class="card"><div class="toolbar"><span class="status-pill status-${finding.severity}">${esc(finding.severity)}</span><b>${esc(finding.code)} · ${esc(finding.item||'Assembly')}</b><span>${window.reviewIndex+1} of ${visible.length}</span></div><h3>${esc(finding.check.replaceAll('_',' '))}</h3><p>${esc(finding.message)}</p>${editor||'<p class="muted">This finding has no inline-editable BOM line.</p>'}<div class="toolbar"><button data-action="review-prev">Previous</button><button data-action="review-skip">Skip</button>${finding.ignored?`<button data-action="unaccept-finding" data-code="${esc(finding.code)}" data-item="${esc(finding.item)}" data-check="${esc(finding.check)}" data-message="${esc(finding.message)}">Unaccept</button>`:`<button data-action="accept-finding" data-code="${esc(finding.code)}" data-item="${esc(finding.item)}" data-check="${esc(finding.check)}" data-message="${esc(finding.message)}">Accept</button>`}<button class="primary" data-action="review-fix-next">Fix &amp; Next</button><button data-action="review-next">Next</button><button data-action="finding-navigation" data-code="${esc(finding.code)}" data-item="${esc(finding.item)}" data-line-id="${finding.line_id??''}" data-part-key="${esc(finding.part_key||'')}">Open finding</button></div></div>`}
+async function reviewFixNext(){for(const field of document.querySelectorAll('[data-review-field]'))await api('field',json('POST',{table:field.dataset.table,id:field.dataset.rowid,field:field.dataset.reviewField,value:field.value}));bomCheckView()}
+function reviewMove(delta){window.reviewIndex=Math.max(0,Math.min((window.reviewFindings||[]).length-1,(window.reviewIndex||0)+delta));bomCheckView()}
+document.addEventListener('click',event=>{const el=event.target.closest('[data-action]');if(!el)return;const action=el.dataset.action;if(action==='review-fix-next')reviewFixNext().catch(error);else if(action==='review-next'||action==='review-skip')reviewMove(1);else if(action==='review-prev')reviewMove(-1)});
+document.addEventListener('change',event=>{const el=event.target.closest('[data-action]');if(!el)return;const action=el.dataset.action;if(action==='review-filter-code'){window.checkCode=el.value;window.reviewIndex=0;bomCheckView()}else if(action==='review-filter-severity'){window.checkSeverity=el.value;window.reviewIndex=0;bomCheckView()}else if(action==='review-filter-check'){window.checkType=el.value;window.reviewIndex=0;bomCheckView()}else if(action==='review-show-accepted'){window.showAccepted=el.checked;window.reviewIndex=0;bomCheckView()}});
+bomCheckView=bomCheckReviewView;
 function openBomCheck(filters={}){window.checkCode=filters.code||'';window.checkSeverity=filters.severity||'';window.checkType=filters.check||'';tab='BOM-CHECK';nav();bomCheckView()}
 async function navigateFinding(el){const code=el.dataset.code,lineId=el.dataset.lineId,partKey=el.dataset.partKey;if(!lineId&&partKey){tab='PARTS';nav();await partDetail(partKey);return}tab='ASSEMBLIES';currentAssembly=code;window.highlightLineId=Number(lineId)||0;nav();await assemblyDetail(code);if(lineId)document.getElementById('bom-line-'+lineId)?.scrollIntoView({behavior:'smooth',block:'center'})}
 async function acceptFinding(el,accepted){const note=accepted?(prompt('Acceptance note (optional)')||''):'';await api('bom-check/'+(accepted?'ignore':'unignore'),json('POST',{code:el.dataset.code,item:el.dataset.item,check:el.dataset.check,message:el.dataset.message,note}));bomCheckView()}
@@ -2020,6 +3008,8 @@ function setQty(code,delta,val){let n=val===undefined?(Number(order[code]||0)+de
 async function combinedView(){const codes=Object.keys(order);if(!codes.length){$('#combined').innerHTML='<h3>Combined BOM</h3><p class="muted">Set quantities above to build an order.</p>';return}
 const d=await api('order/combined',json('POST',{order,overage:Number(window.overage||0)}));const table=rows=>`<div class="scroll"><table><thead><tr><th>Section</th><th>Part Number</th><th>G-Number</th><th>Description</th><th>Material</th><th>Supplier</th><th>Total Qty</th><th>Used in</th><th>Unit cost AUD</th><th>Ext cost AUD</th></tr></thead><tbody>${rows.map(x=>`<tr><td>${esc(x.section)}</td><td>${esc(x.part_number||x.part_number_raw||'')}</td><td>${esc(x.g_number||'')}</td><td>${esc(x.description||'')}</td><td>${esc(x.material||'')}</td><td>${esc(x.supplier||'')}</td><td>${x.qty}</td><td>${esc(x.used||'')}</td><td>${fmt(x.unit_cost_aud??x.unit_cost)}</td><td>${fmt(x.ext_cost)}</td></tr>`).join('')}</tbody></table></div>`;
 $('#combined').innerHTML=`<h3>Combined BOM</h3><div class="toolbar"><button onclick="window.perAssembly=!window.perAssembly;combinedView()">${window.perAssembly?'Show combined BOM':'Per-assembly view'}</button></div>${d.missing?`<div class="alert">${(d.missing_detail||[]).map(x=>`${esc(x.part_key)}: ${esc(x.reason)}`).join('<br>')}</div>`:''}<p>Order material total: <b>AUD ${fmt(d.total)}</b>${Object.entries(d.assembly_totals||{}).map(([code,total])=>` · ${esc(code)}: AUD ${fmt(total)}`).join('')}</p>${window.perAssembly?Object.entries(d.per_assembly).map(([code,rows])=>{const meta=d.assembly_meta[code]||{};return `<div class="print-header">${esc(code)} · Rev ${esc(meta.revision||'—')} · BOM hash ${esc((meta.bom_hash||'').slice(0,8))} · exported ${new Date().toISOString().slice(0,10)}</div><h4>${esc(code)}</h4>${table(rows)}`}).join(''):table(d.lines)}`}
+async function renderOrderLandedEstimate(){const host=$('#combined');if(!host)return;const old=$('#order-landed-estimate');old?.remove();if(!Object.keys(order).length)return;try{const query=new URLSearchParams({order:JSON.stringify(order),destination:'AU'}),data=await api('costing/order?'+query),card=document.createElement('div');card.id='order-landed-estimate';card.className='card';card.innerHTML=`<h3>Estimated landed cost</h3><p>${data.units} ordered units · USD ${fmt(data.total_landed_usd)} · AUD ${fmt(data.total_landed_aud)}</p>${data.missing?.length?`<div class="alert">${data.missing.map(esc).join('<br>')}</div>`:''}`;host.prepend(card)}catch(error){const card=document.createElement('div');card.id='order-landed-estimate';card.className='alert';card.textContent=error.message;host.prepend(card)}}
+const originalCombinedViewV3=combinedView,originalOrderViewV3=orderView;combinedView=async function(){await originalCombinedViewV3();await renderOrderLandedEstimate()};orderView=async function(){await originalOrderViewV3();document.querySelectorAll('.tile').forEach(tile=>{if(tile.querySelector('.cost-thumb'))return;const code=tile.querySelector('h3')?.textContent;if(!code)return;const image=document.createElement('img');image.className='cost-thumb';image.alt='';image.src='/api/image/'+encodeURIComponent(code);tile.prepend(image)})}
 async function saveOrder(){const ref=$('#order-ref').value||'Order';await api('orders',json('POST',{ref,order,notes:''}));alert('Order saved')}
 async function loadOrder(){const d=await api('orders');const found=prompt('Saved order ref:\\n'+d.orders.map(x=>x.ref).join('\\n'));const o=d.orders.find(x=>x.ref===found);if(o){order=JSON.parse(o.lines_json);persistOrder();orderView()}}
 async function download(name,path,obj){const r=await fetch('/api/'+path,{method:'POST',headers:{'Content-Type':'application/json','X-PB-App':'1'},body:JSON.stringify(obj||{})});if(!r.ok)return error(await r.json());const blob=await r.blob(),a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();URL.revokeObjectURL(a.href)}
@@ -2069,9 +3059,52 @@ async function saveFx(c,v){await api('fx',json('POST',{currency:c,rate_to_aud:Nu
 async function saveDest(id,k,v){await api('destination/'+id,json('POST',{[k]:v}))}
 async function addFx(){const c=prompt('Currency code');if(c)await api('fx',json('POST',{currency:c.toUpperCase(),rate_to_aud:0}))}
 async function addDestination(){const n=prompt('Destination name');if(n)await api('destination',json('POST',{name:n}))}
+function costSettingForBlock(block,scope){if(block.params?.setting)return block.params.setting;return({markup:'internal_markup_pct',tooling:'tooling_markup_pct',freight_kg:'freight_usd_per_kg',multiply:'rrp_markup',labour:scope==='part'?'labour_usd_per_hr':''})[block.type]||''}
+function costProductField(block,scope){return({exw:'exw_cny',labour:scope==='part'?'labour_hours':'labour_cny',packaging:'packaging_usd',tooling:'tool_cny',freight_kg:'weight_kg',kit_labour:'labour_cny'})[block.type]||''}
+function costUnit(key){return key?.endsWith('_pct')?'%':key==='freight_usd_per_kg'?'USD/kg':key==='labour_usd_per_hr'?'USD/hr':'rate'}
+function renderCostProductList(){const list=$('#cost-product-list');if(!list)return;const query=String(window.costSearch||'').toLowerCase(),products=(window.costProducts||[]).filter(row=>`${row.code} ${row.description}`.toLowerCase().includes(query)).slice(0,40);list.innerHTML=products.map(row=>`<button class="cost-product" data-action="choose-cost-product" data-code="${esc(row.code)}"><img src="/api/image/${encodeURIComponent(row.image_code||row.code)}" alt=""><span><b>${esc(row.code)}</b><br>${esc(row.description||'')}</span></button>`).join('')||'<span class="muted">No matching products.</span>'}
+function costFlowBlockCard(block,index,data,result,scope,code){const setting=costSettingForBlock(block,scope),field=costProductField(block,scope),product=result.product||{},rateValue=setting?data.settings[setting]:field?product[field]:null,unit=setting?costUnit(setting):field?(field.endsWith('_cny')?'CNY':field.endsWith('_usd')?'USD':field.endsWith('_kg')?'kg':field==='labour_hours'?'hours':''):'',contribution=result.blocks[index]?.contribution||0,valueAfter=result.blocks[index]?.value_after;return `<article class="flow-card ${block.enabled?'':'disabled'}" draggable="true" data-cost-block="${index}"><div class="flow-head"><span class="flow-handle" title="Drag to reorder">⠿</span><strong>${esc(block.label||block.type)}</strong><label><input type="checkbox" data-action="cost-block-enabled" data-index="${index}" ${block.enabled?'checked':''}></label><button data-action="remove-cost-block" data-index="${index}" aria-label="Delete block">×</button></div><div class="flow-rate">${setting?`<input class="field" type="number" step="0.01" data-action="cost-setting" data-setting="${esc(setting)}" value="${esc(rateValue??'')}">`:field?`<input class="field" type="number" step="0.01" data-action="cost-product-input" data-field="${field}" data-code="${esc(code)}" value="${esc(rateValue??'')}">`:block.type==='fixed'?`<input class="field" type="number" step="0.01" data-action="cost-fixed-amount" data-index="${index}" value="${esc(block.params?.amount??0)}">`:block.type==='fx'?`<span>${fmt(data.fx?.[block.params?.from||'CNY'])} USD/unit</span>`:'<span>—</span>'}<small>${esc(unit)}</small></div><div class="flow-value">After: ${fmt(valueAfter)} USD</div><p><span class="contribution-chip">+ ${fmt(contribution)} USD</span></p></article>`}
+function costFlowBlockCardV3(block,index,data,result,scope,code){const setting=costSettingForBlock(block,scope),field=costProductField(block,scope),product=result.product||{},settingValue=setting?data.settings[setting]:null,productValue=field?product[field]:null,unit=field?(field.endsWith('_cny')?'CNY':field.endsWith('_usd')?'USD':field.endsWith('_kg')?'kg':field==='labour_hours'?'hours':''):'',contribution=result.blocks[index]?.contribution||0,valueAfter=result.blocks[index]?.value_after,rateWidget=setting?`<label>Rate <input class="field" type="number" step="0.01" data-action="cost-setting" data-setting="${esc(setting)}" value="${esc(settingValue??'')}"><small>${esc(costUnit(setting))}</small></label>`:'',inputWidget=field?`<label>Input <input class="field" type="number" step="0.01" data-action="cost-product-input" data-field="${field}" data-code="${esc(code)}" value="${esc(productValue??'')}"><small>${esc(unit)}</small></label>`:'',fixedWidget=block.type==='fixed'?`<label>Amount <input class="field" type="number" step="0.01" data-action="cost-fixed-amount" data-index="${index}" value="${esc(block.params?.amount??0)}"><small>${esc(block.params?.currency||'USD')}</small></label>`:'',fxWidget=block.type==='fx'?`<span>${fmt(data.fx?.[block.params?.from||'CNY'])} USD/unit</span>`:'';return `<article class="flow-card ${block.enabled?'':'disabled'}" draggable="true" data-cost-block="${index}"><div class="flow-head"><span class="flow-handle" title="Drag to reorder">⠿</span><strong>${esc(block.label||block.type)}</strong><label><input type="checkbox" data-action="cost-block-enabled" data-index="${index}" ${block.enabled?'checked':''}></label><button data-action="remove-cost-block" data-index="${index}" aria-label="Delete block">×</button></div><div class="flow-rate">${rateWidget}${inputWidget}${fixedWidget}${fxWidget||(!rateWidget&&!inputWidget&&!fixedWidget?'<span>—</span>':'')}</div><div class="flow-value">After: ${fmt(valueAfter)} USD</div><p><span class="contribution-chip">+ ${fmt(contribution)} USD</span></p></article>`}
+costFlowBlockCard=costFlowBlockCardV3;
+async function costingFlowView(){const scope=window.costScope||'part',destination=window.costFlowDestination||'AU',catalog=await api(`cost-dashboard?kind=${scope}&destination=${destination}`);window.costProducts=catalog.rows||[];let code=window.costCode;if(!window.costProducts.some(row=>row.code===code))code=window.costProducts[0]?.code||'';window.costCode=code;if(!code){$('#app').innerHTML=`<h2>COSTING FLOW</h2><p class="muted">No ${scope}s to cost yet. Import a workbook or cost workbook in DATA.</p>`;return}const query=new URLSearchParams({code,scope,destination}),data=await api('cost-flow?'+query),result=data.result,blocks=data.flow;window.costFlowBlocks=blocks;window.costFlowScope=scope;window.costFlowDestination=destination;const contributionRows=blocks.map((block,index)=>({block,index,value:Number(result.blocks[index]?.contribution||0)})),palette=['#2876b8','#48a16b','#ddaa3a','#8a6bc1','#d57b53','#4a9da0','#8998a6'],positive=contributionRows.reduce((sum,row)=>sum+Math.max(0,row.value),0)||1,product=result.product||{},impact=window.costInputImpact||[];window.costInputImpact=[];const kitLabour=contributionRows.filter(row=>row.block.type==='kit_labour').reduce((sum,row)=>sum+row.value,0);$('#app').innerHTML=`<h2>COSTING FLOW</h2><div class="cost-top"><div class="card cost-picker"><div class="tabs scope-tabs">${[['part','Part'],['kit','Kit'],['assembly','Assembly']].map(([key,label])=>`<button class="${scope===key?'active':''}" data-action="cost-scope" data-scope="${key}">${label}</button>`).join('')}</div><div class="tabs destination-tabs">${['AU','US','EU'].map(key=>`<button class="${destination===key?'active':''}" data-action="cost-destination-select" data-destination="${key}">${key}</button>`).join('')}</div><input id="cost-product-search" class="field" placeholder="Search products…" value="${esc(window.costSearch||'')}"><div id="cost-product-list" class="cost-product-list"></div></div><div class="card"><img class="cost-thumb" src="/api/image/${encodeURIComponent(code)}" alt=""><h3>${esc(code)}</h3><p>${esc(product.description||product.name||'')}</p><span class="pill">${esc(scope)}</span></div></div><div class="cost-flow-layout"><section><div class="flow-grid">${blocks.map((block,index)=>costFlowBlockCard(block,index,data,result,scope,code)).join('')}</div><div class="toolbar"><select id="cost-add-block-type" class="field">${['exw','markup','fx','labour','packaging','tooling','freight_kg','pct_of','checkpoint','children','kit_labour','fixed','multiply'].map(type=>`<option value="${type}">${type.replaceAll('_',' ')}</option>`).join('')}</select><button data-action="add-cost-block">+ Add block</button><button class="primary" data-action="save-cost-flow">Save flow</button></div></section><aside class="cost-side"><div class="card"><h3>Cost contributions</h3><div class="contribution-bar">${contributionRows.map(({value},index)=>value>0?`<span title="${esc(blocks[index].label)} ${fmt(value)} USD" style="width:${Math.max(1,value/positive*100)}%;background:${palette[index%palette.length]}"></span>`:'').join('')}</div>${contributionRows.map(({block,value},index)=>`<p><span class="pill" style="border-left:9px solid ${palette[index%palette.length]}">${esc(block.label)}</span> ${fmt(value)} USD</p>`).join('')}</div><div class="card"><h3>Sell side</h3><p>Landed USD <b>${fmt(result.landed_usd)}</b></p><p>Landed AUD <b>${fmt(result.landed_aud)}</b></p><p>Calculated RRP AUD <b>${fmt(result.rrp_aud)}</b></p>${result.web_rrp_aud==null?'<p class="muted">Not sold separately</p>':`<p>Web RRP AUD <b>${fmt(result.web_rrp_aud)}</b></p><span class="margin-chip ${result.web?.below_target?'below':''}">Retained ${fmt(result.web?.margin_pct)}%</span><span class="margin-chip ${result.tier1?.below_target?'below':''}">Tier 1 ${fmt(result.tier1?.margin_pct)}%</span><span class="margin-chip ${result.tier2?.below_target?'below':''}">Tier 2 ${fmt(result.tier2?.margin_pct)}%</span>`}${result.reference_landed_usd!=null?`<p>Reference landed USD ${fmt(result.reference_landed_usd)} · gap ${fmt((result.landed_usd??0)-result.reference_landed_usd)}</p>`:''}${scope==='kit'?`<p>Kit labour delta ${fmt(kitLabour)} USD · contents-only ${fmt((result.landed_usd??0)-kitLabour)} USD</p>`:''}${result.unpriced?`<div class="alert">${esc(result.missing_reason)}</div>`:''}</div>${impact.length?`<div class="card"><h3>Where-used landed impact</h3>${impact.map(row=>`<p>${esc(row.code)} · ${fmt(row.previous_landed_usd)} → ${fmt(row.landed_usd)} USD · Δ ${fmt(row.delta_usd)} USD</p>`).join('')}</div>`:''}</aside></div>`;renderCostProductList()}
+costingView=costingFlowView;
+const originalCostingViewForFx=costingView;costingView=async function(){await originalCostingViewForFx();if(!window.costFlowBlocks)return;const query=new URLSearchParams({code:window.costCode,scope:window.costScope||'part',destination:window.costFlowDestination||'AU'}),data=await api('cost-flow?'+query);window.costFlowFx=data.fx||{};document.querySelectorAll('.flow-card[data-cost-block]').forEach(card=>{const block=window.costFlowBlocks[Number(card.dataset.costBlock)];if(block?.type!=='fx'||card.querySelector('[data-action="cost-fx-rate"]'))return;const input=document.createElement('input');input.className='field';input.type='number';input.step='0.0001';input.dataset.action='cost-fx-rate';input.dataset.currency=block.params?.from||'CNY';input.value=window.costFlowFx[input.dataset.currency]??'';card.querySelector('.flow-rate').append(input)})};
 async function dataView(){const d=await api('data');$('#app').innerHTML=`<h2>DATA</h2><div class="split"><div class="card"><h3>Import workbook / CAD list</h3><p class="hint">Import always previews before committing. Empty database by default.</p><input type="file" id="importfile" accept=".xlsx,.xlsm,.csv"><div class="toolbar"><select id="importmode" class="field"><option value="workbook">Workbook</option><option value="cad">CAD parts list</option><option value="prices">Prices</option></select><select id="cadassembly" class="field">${d.assemblies.map(a=>`<option>${esc(a.code)}</option>`).join('')}</select><button class="primary" onclick="previewUpload()">Preview import</button></div><div id="preview" class="preview"></div></div><div class="card"><h3>Import prices from PartsFinder</h3><input id="pfpath" class="field" placeholder="Path to partsfinder.db" style="width:100%"><button onclick="previewPF()">Preview matched prices</button><div id="pfpreview"></div><h3>Export / safety</h3><button onclick="download('AssemblyBuilder.xlsx','data/export')">Export full workbook</button><p><button onclick="flushAll()">Flush all data</button></p></div></div><div class="card"><h3>Check Fusion BOM against master</h3><p>Read-only comparison. Differences are labelled “Fusion is out of date here”.</p><input type="file" id="fusion-file" accept=".xlsx,.xlsm,.csv"><select id="fusion-assembly" class="field">${d.assemblies.map(a=>`<option value="${esc(a.code)}">${esc(a.code)}</option>`).join('')}</select><button onclick="checkFusion()">Compare to master</button><div id="fusion-result"></div></div><div class="card"><h3>Recent changes · undo</h3>${d.edits.map(x=>`<p>${esc(x.ts)} · ${esc(x.tbl)} ${esc(x.row_id)}.${esc(x.field)}: ${esc(x.old)} → ${esc(x.new)} ${x.undone?'(undone)':`<button data-action="undo-edit" data-id="${x.id}">Undo</button>`}</p>`).join('')||'<p class="muted">No edits yet.</p>'}</div><div class="card"><h3>Imports copied to raw/</h3>${d.raw.map(x=>`<p>${esc(x)}</p>`).join('')||'<p class="muted">None yet.</p>'}</div>`}
+async function saveCostFlow(){await api('cost-flow',json('POST',{scope:window.costFlowScope,destination:window.costFlowDestination,blocks:window.costFlowBlocks}));costingView()}
+async function saveCostSettingInput(el){await api('cost-setting',json('POST',{key:el.dataset.setting,destination:window.costFlowDestination,value:el.value}));costingView()}
+async function saveCostProductInput(el){const result=await api('cost-input',json('POST',{scope:window.costFlowScope,code:window.costCode,field:el.dataset.field,value:el.value}));window.costInputImpact=result.where_used_impact||[];costingView()}
+async function costDashboardView(){const kind=window.costDashboardKind||'part',destination=window.costDashboardDestination||'AU',groupBy=window.costDashboardGroup||'',below=!!window.costDashboardBelow,unpriced=!!window.costDashboardUnpriced,query=new URLSearchParams({kind,destination,group_by:groupBy,below_target:below?'1':'0',unpriced:unpriced?'1':'0'}),data=await api('cost-dashboard?'+query),rows=data.rows||[],sort=window.costDashboardSort||'code',direction=window.costDashboardDirection||1;rows.sort((a,b)=>{const av=a[sort]??'',bv=b[sort]??'';return(typeof av==='number'&&typeof bv==='number'?(av-bv):String(av).localeCompare(String(bv)))*direction});const fields=[['po_value_usd','PO value USD'],['landed_usd','Total landed USD'],['landed_aud','Landed AUD'],['rrp_aud','Calc RRP AUD'],['web_rrp_aud','Web RRP AUD'],['retained_margin_pct','Retained margin %'],['tier1_margin_pct','Tier 1 %'],['tier2_margin_pct','Tier 2 %']];let lastGroup=null;const body=rows.map(row=>{const group=groupBy?(row[groupBy]||'Unassigned'):'';let heading='';if(groupBy&&group!==lastGroup){lastGroup=group;heading=`<tr><th colspan="12">${esc(group)}</th></tr>`}const total=row.contributions.reduce((sum,value)=>sum+Math.max(0,Number(value)||0),0)||1,bar=row.contributions.map((value,index)=>value>0?`<span style="width:${Math.max(1,value/total*100)}%;background:${['#2876b8','#48a16b','#ddaa3a','#8a6bc1','#d57b53'][index%5]}"></span>`:'').join('');return `${heading}<tr data-action="open-cost-flow-row" data-code="${esc(row.code)}" data-scope="${kind}"><td><img class="cost-thumb" src="/api/image/${encodeURIComponent(row.image_code||row.code)}" alt=""></td><td>${esc(row.code)}</td><td>${esc(row.description)}</td>${fields.map(([field])=>`<td>${field.includes('margin')?fmt(row[field])+'%':fmt(row[field])}</td>`).join('')}<td><div class="cost-dash-bar">${bar}</div></td></tr>`}).join('');$('#app').innerHTML=`<h2>COST DASHBOARD</h2><div class="tabs">${[['part','Parts'],['assembly','Assemblies'],['kit','Kits']].map(([key,label])=>`<button class="${kind===key?'active':''}" data-action="cost-dashboard-kind" data-kind="${key}">${label}</button>`).join('')}</div><div class="toolbar"><label>Destination <select class="field" data-action="cost-dashboard-destination">${[['AU','Australia'],['US','United States'],['EU','Europe']].map(([key,label])=>`<option value="${key}" ${destination===key?'selected':''}>${label}</option>`).join('')}</select></label><label>Group by <select class="field" data-action="cost-dashboard-group"><option value="">None</option><option value="classification" ${groupBy==='classification'?'selected':''}>Classification</option><option value="supplier" ${groupBy==='supplier'?'selected':''}>Supplier</option></select></label><label><input type="checkbox" data-action="cost-dashboard-below" ${below?'checked':''}> Below target</label><label><input type="checkbox" data-action="cost-dashboard-unpriced" ${unpriced?'checked':''}> Unpriced</label></div><div class="scroll"><table class="cost-dashboard-table"><thead><tr><th>Image</th><th class="sortable" data-action="sort-cost-dashboard" data-sort="code">Code</th><th class="sortable" data-action="sort-cost-dashboard" data-sort="description">Description</th>${fields.map(([field,label])=>`<th class="sortable" data-action="sort-cost-dashboard" data-sort="${field}">${label}</th>`).join('')}<th>Contribution</th></tr></thead><tbody>${body||'<tr><td colspan="12" class="muted">No products match these filters.</td></tr>'}</tbody></table></div>`}
+async function partDetailV3(key){const [d,impact]=await Promise.all([api('part/'+encodeURIComponent(key)),api('cost-impact?part='+encodeURIComponent(key))]),p=d.part;$('#app').innerHTML=`<div class="toolbar"><button onclick="partsView()">← Parts</button><button data-action="open-cost-flow-row" data-code="${esc(key)}" data-scope="part">Open cost flow</button></div><div class="cost-top"><img class="cost-thumb" src="/api/image/${encodeURIComponent(key)}" alt=""><h2>${esc(p.part_number||p.key)} — ${esc(p.description||'')}</h2></div><div class="grid">${[['part_number','Part number'],['g_number','G-Number'],['description','Description'],['material','Material'],['classification','Classification'],['supplier_type','Supplier type'],['supplier','Supplier'],['suggested_code','Suggested code'],['hs_code','HS code'],['weight_kg','Weight kg'],['notes','Notes']].map(([field,label])=>`<label>${label}<input class="field" data-action="save-field" data-table="parts" data-rowid="${esc(key)}" data-field="${field}" value="${esc(p[field]||'')}"></label>`).join('')}</div><h3>Price history</h3><div class="toolbar"><input id="pcost" class="field" type="number" placeholder="Unit cost"><input id="pcur" class="field" value="AUD" placeholder="Currency"><input id="psupplier" class="field" placeholder="Supplier"><input id="pdate" class="field" placeholder="Date"><input id="pmoq" class="field" placeholder="MOQ"><button data-action="add-part-cost" data-key="${esc(key)}">Add price</button></div>${d.costs.map(c=>`<p>${fmt(c.unit_cost)} ${esc(c.currency)} · ${esc(c.date)} · ${esc(c.supplier)} · ${esc(c.source)} <button data-action="delete-part-cost" data-id="${c.id}" data-key="${esc(key)}">Delete</button></p>`).join('')||'<p class="muted">No price history.</p>'}<h3>Where-used landed cost</h3><div class="scroll"><table><tr><th>Assembly / Kit</th><th>Part quantity</th><th>Landed USD</th><th>Cost status</th></tr>${impact.where_used.map(row=>`<tr><td>${esc(row.code)}</td><td>${fmt(row.quantity)}</td><td>${fmt(row.landed_usd)}</td><td>${esc(row.missing_reason||'Priced')}</td></tr>`).join('')||'<tr><td colspan="4" class="muted">Not used in an assembly or kit.</td></tr>'}</table></div>`}
+partDetail=partDetailV3;
+function addThumbToRow(row,code){if(!code||row.querySelector('.cost-thumb'))return;const cell=row.querySelector('td');if(!cell)return;const image=document.createElement('img');image.className='cost-thumb';image.alt='';image.src='/api/image/'+encodeURIComponent(code);cell.prepend(image)}
+const originalAssemblyDetailForImages=assemblyDetail,originalAssemblyViewForImages=assemblyView,originalPartsViewForImages=partsView,originalDashboardViewForImages=dashboardView;
+assemblyDetail=async function(code){await originalAssemblyDetailForImages(code);const heading=$('#app h2');if(heading&&!heading.querySelector('.cost-thumb')){const image=document.createElement('img');image.className='cost-thumb';image.alt='';image.src='/api/image/'+encodeURIComponent(code);heading.prepend(image)}};
+assemblyView=async function(){await originalAssemblyViewForImages();document.querySelectorAll('#app tr[data-action="open-assembly"]').forEach(row=>addThumbToRow(row,row.dataset.code))};
+partsView=async function(){await originalPartsViewForImages();document.querySelectorAll('#app tr[data-action="open-part"]').forEach(row=>addThumbToRow(row,row.dataset.key||row.dataset.code))};
+dashboardView=async function(){await originalDashboardViewForImages();document.querySelectorAll('#app tr[data-code]').forEach(row=>addThumbToRow(row,row.dataset.code))};
+document.addEventListener('input',event=>{if(event.target.id==='cost-product-search'){window.costSearch=event.target.value;renderCostProductList()}});
+document.addEventListener('change',event=>{const input=event.target.closest('[data-action="cost-fx-rate"]');if(input)api('fx-usd',json('POST',{currency:input.dataset.currency,usd_per_unit:Number(input.value)})).then(costingView).catch(error)});
+function addFlowEditorControls(){const icons={exw:'📦',markup:'↗',fx:'💱',labour:'⚒',packaging:'🧰',tooling:'🛠',freight_kg:'🚚',pct_of:'%',checkpoint:'✓',children:'▤',kit_labour:'⚒',fixed:'$',multiply:'×'};document.querySelectorAll('.flow-card[data-cost-block]').forEach((card,index)=>{const title=card.querySelector('.flow-head strong'),block=window.costFlowBlocks[index];if(title&&!title.dataset.icon){title.dataset.icon='1';title.prepend(document.createTextNode(`${icons[block?.type]||'◉'} `))}const button=document.createElement('button');button.className='flow-insert';button.type='button';button.title='Insert a block here';button.textContent='＋';button.dataset.action='insert-cost-block';button.dataset.index=String(index+1);card.after(button)})}
+const originalCostingViewForInsert=costingView;costingView=async function(){await originalCostingViewForInsert();addFlowEditorControls()};
+document.addEventListener('click',event=>{const el=event.target.closest('[data-action]');if(!el)return;if(el.dataset.action==='insert-cost-block'){document.querySelector('.block-palette')?.remove();const palette=document.createElement('div');palette.className='card block-palette';palette.innerHTML=['exw','markup','fx','labour','packaging','tooling','freight_kg','pct_of','checkpoint','children','kit_labour','fixed','multiply'].map(type=>`<button data-action="choose-insert-block" data-index="${esc(el.dataset.index)}" data-type="${type}">${type.replaceAll('_',' ')}</button>`).join('');el.after(palette)}else if(el.dataset.action==='choose-insert-block'){const type=el.dataset.type,params=type==='fx'?{from:'CNY'}:type==='pct_of'?{setting:'duty_pct',of:'Landed'}:type==='checkpoint'?{name:'Checkpoint'}:type==='multiply'?{setting:'rrp_markup',checkpoint:'RRP'}:type==='fixed'?{currency:'USD',amount:0}:{};window.costFlowBlocks.splice(Number(el.dataset.index),0,{id:(crypto.randomUUID?.()||Math.random().toString(36).slice(2)).slice(0,10),type,label:type.replaceAll('_',' '),enabled:true,params});saveCostFlow().catch(error)}});
+document.addEventListener('click',event=>{const el=event.target.closest('[data-action]');if(!el)return;const action=el.dataset.action;if(action==='cost-scope'){window.costScope=el.dataset.scope;window.costCode='';costingView()}else if(action==='cost-destination-select'){window.costFlowDestination=el.dataset.destination;costingView()}else if(action==='choose-cost-product'){window.costCode=el.dataset.code;costingView()}else if(action==='save-cost-flow'){saveCostFlow().catch(error)}else if(action==='add-cost-block'){const type=$('#cost-add-block-type').value,params=type==='fx'?{from:'CNY'}:type==='pct_of'?{setting:'duty_pct',of:'Landed'}:type==='checkpoint'?{name:'Checkpoint'}:type==='multiply'?{setting:'rrp_markup',checkpoint:'RRP'}:type==='fixed'?{currency:'USD',amount:0}:{};window.costFlowBlocks.push({id:(crypto.randomUUID?.()||Math.random().toString(36).slice(2)).slice(0,10),type,label:type.replaceAll('_',' '),enabled:true,params});saveCostFlow().catch(error)}else if(action==='remove-cost-block'){window.costFlowBlocks.splice(Number(el.dataset.index),1);saveCostFlow().catch(error)}else if(action==='open-cost-flow-row'){window.costScope=el.dataset.scope;window.costCode=el.dataset.code;tab='COSTING';nav();costingView()}else if(action==='sort-cost-dashboard'){if(window.costDashboardSort===el.dataset.sort)window.costDashboardDirection*=-1;else{window.costDashboardSort=el.dataset.sort;window.costDashboardDirection=1}costDashboardView()}});
+document.addEventListener('change',event=>{const el=event.target.closest('[data-action]');if(!el)return;const action=el.dataset.action;if(action==='cost-setting')saveCostSettingInput(el).catch(error);else if(action==='cost-product-input')saveCostProductInput(el).catch(error);else if(action==='cost-block-enabled'){const index=Number(el.dataset.index);window.costFlowBlocks[index].enabled=el.checked;saveCostFlow().catch(error)}else if(action==='cost-fixed-amount'){const index=Number(el.dataset.index);window.costFlowBlocks[index].params.amount=Number(el.value);saveCostFlow().catch(error)}else if(action==='cost-dashboard-kind'){window.costDashboardKind=el.dataset.kind;costDashboardView()}else if(action==='cost-dashboard-destination'){window.costDashboardDestination=el.value;costDashboardView()}else if(action==='cost-dashboard-group'){window.costDashboardGroup=el.value;costDashboardView()}else if(action==='cost-dashboard-below'){window.costDashboardBelow=el.checked;costDashboardView()}else if(action==='cost-dashboard-unpriced'){window.costDashboardUnpriced=el.checked;costDashboardView()}});
+document.addEventListener('dragstart',event=>{const card=event.target.closest('[data-cost-block]');if(card){event.dataTransfer.setData('text/plain',String(card.dataset.costBlock));event.dataTransfer.effectAllowed='move'}});
+document.addEventListener('dragover',event=>{if(event.target.closest('[data-cost-block]'))event.preventDefault()});
+document.addEventListener('drop',event=>{const card=event.target.closest('[data-cost-block]');if(!card)return;event.preventDefault();const from=Number(event.dataTransfer.getData('text/plain')),to=Number(card.dataset.costBlock);if(from===to||!Number.isInteger(from)||!Number.isInteger(to))return;const [block]=window.costFlowBlocks.splice(from,1);window.costFlowBlocks.splice(to,0,block);saveCostFlow().catch(error)});
+async function dataViewV3(){const [d,settings]=await Promise.all([api('data'),api('app-settings')]);const result=window.dataActionResult;window.dataActionResult=null;$('#app').innerHTML=`<h2>DATA</h2>${result?`<div class="alert">${esc(JSON.stringify(result))}</div>`:''}<div class="split"><div class="card"><h3>Import workbook / CAD list</h3><p class="hint">Import always previews before committing. The app starts empty; cost workbooks add purchasing and sell-side inputs.</p><input type="file" id="importfile" accept=".xlsx,.xlsm,.csv"><div class="toolbar"><select id="importmode" class="field"><option value="workbook">BOM workbook</option><option value="cad">CAD parts list</option><option value="prices">Prices</option><option value="cost_workbook">Cost workbook</option></select><select id="cadassembly" class="field">${d.assemblies.map(a=>`<option value="${esc(a.code)}">${esc(a.code)}</option>`).join('')}</select><button class="primary" onclick="previewUpload()">Preview import</button></div><div id="preview" class="preview"></div></div><div class="card"><h3>Import prices from PartsFinder</h3><input id="pfpath" class="field" placeholder="Path to partsfinder.db" style="width:100%"><button onclick="previewPF()">Preview matched prices</button><div id="pfpreview"></div><h3>Export / safety</h3><button onclick="download('AssemblyBuilder.xlsx','data/export')">Export full workbook</button><p><button onclick="flushAll()">Flush all data</button></p></div></div><div class="split"><div class="card"><h3>Catalogue images</h3><p>Preview matched and unmatched products before importing a PDF, ZIP or named image files.</p><input type="file" id="image-import-file" accept=".pdf,.zip,.png,.jpg,.jpeg,.webp"><button onclick="previewImagesUpload()">Preview image import</button><div id="image-preview"></div></div><div class="card"><h3>Watched folders</h3><label>Images / catalogue folder <input id="images-folder" class="field" style="width:100%" value="${esc(settings.images_folder)}"></label><label>Drawings / packs folder <input id="drawings-folder" class="field" style="width:100%" value="${esc(settings.drawings_folder)}"></label><div class="toolbar"><button onclick="saveWatchedFolders()">Save folders</button><button onclick="refreshWatchedFolders()">Scan now</button></div><p class="hint">Images are copied into the data folder; matching PDFs, drawings and production packs attach by code. Files are never moved or deleted.</p>${d.unmatched_files.length?`<h4>Unmatched files</h4>${d.unmatched_files.map(file=>`<div class="toolbar"><span>${esc(file.filename)} · ${esc(file.message)}</span><select class="field"><option value="">Choose assembly</option>${d.assemblies.map(a=>`<option value="${esc(a.code)}">${esc(a.code)}</option>`).join('')}</select><button data-action="map-folder-file" data-path="${esc(file.path)}">Map</button></div>`).join('')}`:'<p class="muted">No unmatched files.</p>'}</div></div><div class="card"><h3>Data folder</h3><p>Current: <code>${esc(settings.data_dir)}</code></p><p>Config: <code>${esc(settings.config_path)}</code></p><label>New data folder <input id="new-data-dir" class="field" style="width:100%" placeholder="/path/to/AssemblyBuilder data"></label><label><input id="copy-data-dir" type="checkbox"> Copy current data (never moves or deletes it)</label><button onclick="saveDataDirectory()">Save for next restart</button><p class="hint">${esc(settings.one_pc_at_a_time)}</p></div><div class="card"><h3>Check Fusion BOM against master</h3><p>Read-only comparison. Differences are labelled “Fusion is out of date here”.</p><input type="file" id="fusion-file" accept=".xlsx,.xlsm,.csv"><select id="fusion-assembly" class="field">${d.assemblies.map(a=>`<option value="${esc(a.code)}">${esc(a.code)}</option>`).join('')}</select><button onclick="checkFusion()">Compare to master</button><div id="fusion-result"></div></div><div class="card"><h3>Recent changes · undo</h3>${d.edits.map(x=>`<p>${esc(x.ts)} · ${esc(x.tbl)} ${esc(x.row_id)}.${esc(x.field)}: ${esc(x.old)} → ${esc(x.new)} ${x.undone?'(undone)':`<button data-action="undo-edit" data-id="${x.id}">Undo</button>`}</p>`).join('')||'<p class="muted">No edits yet.</p>'}</div><div class="card"><h3>Imports copied to raw/</h3>${d.raw.map(x=>`<p>${esc(x)}</p>`).join('')||'<p class="muted">None yet.</p>'}</div>`}
+dataView=dataViewV3;
+async function previewImagesUpload(){const file=$('#image-import-file').files[0];if(!file)throw Error('Choose a catalogue PDF, ZIP, or image');const form=new FormData();form.append('file',file);const response=await fetch('/api/images/import',{method:'POST',headers:{'X-PB-App':'1'},body:form}),data=await response.json();if(!response.ok)throw Error(data.error);window.imagePreviewId=data.preview_id;$('#image-preview').innerHTML=`<p>${data.matched.length} matched · ${data.unmatched.length} unmatched</p><p>Matched: ${esc(data.matched.map(x=>x.code).join(', ')||'none')}</p>${data.unmatched.length?`<pre>${esc(JSON.stringify(data.unmatched,null,2))}</pre>`:''}<button class="primary" onclick="commitImageUpload()">Import matched images</button>`}
+async function commitImageUpload(){const result=await api('images/commit',json('POST',{preview_id:window.imagePreviewId}));window.dataActionResult=result;dataView()}
+async function saveWatchedFolders(){const result=await api('app-settings',json('POST',{images_folder:$('#images-folder').value,drawings_folder:$('#drawings-folder').value}));window.dataActionResult=result;dataView()}
+async function refreshWatchedFolders(){window.dataActionResult=await api('folders/refresh',json('POST',{}));dataView()}
+async function saveDataDirectory(){const path=$('#new-data-dir').value.trim();if(!path)throw Error('Enter a data folder path');window.dataActionResult=await api('app-settings',json('POST',{data_dir:path,copy_current:$('#copy-data-dir').checked}));dataView()}
+async function mapFolderFile(el){const assembly=el.parentElement.querySelector('select').value;if(!assembly)throw Error('Choose an assembly');await api('folder-map',json('POST',{path:el.dataset.path,assembly_code:assembly}));await refreshWatchedFolders()}
+document.addEventListener('click',event=>{const el=event.target.closest('[data-action="map-folder-file"]');if(el)mapFolderFile(el).catch(error)});
 async function checkFusion(){const file=$('#fusion-file').files[0];if(!file)throw Error('Choose a Fusion export first');const form=new FormData();form.append('file',file);form.append('assembly_code',$('#fusion-assembly').value);const r=await fetch('/api/fusion/compare',{method:'POST',headers:{'X-PB-App':'1'},body:form}),d=await r.json();if(!r.ok)throw Error(d.error);$('#fusion-result').innerHTML=`<h4>Fusion is out of date here</h4>${d.differences.length?`<pre>${esc(JSON.stringify(d.differences,null,2))}</pre>`:'<p class="muted">No differences found.</p>'}`}
 async function previewUpload(){try{const file=$('#importfile').files[0];if(!file)throw Error('Choose a file first');const fd=new FormData();fd.append('file',file);fd.append('mode',$('#importmode').value);fd.append('assembly_code',$('#cadassembly').value);const r=await fetch('/api/import/preview',{method:'POST',headers:{'X-PB-App':'1'},body:fd});const d=await r.json();if(!r.ok)throw Error(d.error);if(d.mode==='prices'){pricePreview=d.preview_id;$('#preview').innerHTML=`Matched ${d.matched} prices; ${d.unmatched} unmatched.<button onclick="commitPrices()">Commit prices</button>`;return}previewId=d.preview_id;$('#preview').innerHTML=`<h4>Preview: ${esc(d.filename)}</h4><p>${d.counts.assemblies} assemblies · ${d.counts.parts} new/changed parts · ${d.counts.lines} changed lines · ${d.counts.prices} new prices · ${d.counts.flags} new flags</p>${d.assemblies.map(a=>`<label><input type="checkbox" checked value="${esc(a.code)}"><b>${esc(a.code)}</b> ${a.new_assembly?'New assembly':'Existing'}: +${a.added.length} added · −${a.removed.length} removed · ~${a.changed.length} changed; ${a.line_count} lines</label><details><summary>Line-level differences</summary><pre>${esc(JSON.stringify({added:a.added,removed:a.removed,changed:a.changed},null,2))}</pre></details>`).join('')}<details><summary>Part changes and new flags</summary><pre>${esc(JSON.stringify({parts:d.parts,flags:d.flags},null,2))}</pre></details><button class="primary" onclick="commitImport()">Commit selected</button>`}catch(e){error(e)}}
+async function previewUploadV3(){try{const file=$('#importfile').files[0];if(!file)throw Error('Choose a file first');const form=new FormData();form.append('file',file);form.append('mode',$('#importmode').value);form.append('assembly_code',$('#cadassembly').value);const response=await fetch('/api/import/preview',{method:'POST',headers:{'X-PB-App':'1'},body:form}),data=await response.json();if(!response.ok)throw Error(data.error);if(data.mode==='prices'){pricePreview=data.preview_id;$('#preview').innerHTML=`Matched ${data.matched} prices; ${data.unmatched} unmatched.<button onclick="commitPrices()">Commit prices</button>`;return}previewId=data.preview_id;if(data.mode==='cost_workbook'){$('#preview').innerHTML=`<h4>Preview cost workbook: ${esc(data.filename)}</h4><p>${data.counts.parts} part changes · ${data.counts.assemblies} assemblies · ${data.counts.kits} kits · ${data.counts.master_rows} Master rows</p><details><summary>Changed values</summary><pre>${esc(JSON.stringify(data.changes,null,2))}</pre></details><button class="primary" onclick="commitImport()">Commit cost inputs</button>`;return}$('#preview').innerHTML=`<h4>Preview: ${esc(data.filename)}</h4><p>${data.counts.assemblies} assemblies · ${data.counts.parts} new/changed parts · ${data.counts.lines} changed lines · ${data.counts.prices} new prices · ${data.counts.flags} new flags</p>${data.assemblies.map(a=>`<label><input type="checkbox" checked value="${esc(a.code)}"><b>${esc(a.code)}</b> ${a.new_assembly?'New assembly':'Existing'}: +${a.added.length} added · −${a.removed.length} removed · ~${a.changed.length} changed; ${a.line_count} lines</label><details><summary>Line-level differences</summary><pre>${esc(JSON.stringify({added:a.added,removed:a.removed,changed:a.changed},null,2))}</pre></details>`).join('')}<details><summary>Part changes and new flags</summary><pre>${esc(JSON.stringify({parts:data.parts,flags:data.flags},null,2))}</pre></details><button class="primary" onclick="commitImport()">Commit selected</button>`}catch(e){error(e)}}
+previewUpload=previewUploadV3;
 async function commitImport(){const selected=[...$('#preview').querySelectorAll('input:checked')].map(x=>x.value);await api('import/commit',json('POST',{preview_id:previewId,assemblies:selected}));dataView()}
 async function commitPrices(){await api('prices/commit',json('POST',{preview_id:pricePreview}));dataView()}
 async function previewPF(){const d=await api('partsfinder/preview',json('POST',{path:$('#pfpath').value}));pricePreview=d.preview_id;$('#pfpreview').innerHTML=`<p>${d.matched} matched prices found.</p><button onclick="commitPrices()">Import matched prices</button>`}
@@ -2098,6 +3131,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def send_inline(self, payload: bytes, content_type: str) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
@@ -2159,6 +3199,23 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/logo.png" and LOGO.is_file():
                 return self.send_bytes(LOGO.read_bytes(), "logo.png", "image/png")
+            if path.startswith("/api/image/"):
+                code = unquote(path[len("/api/image/"):]).strip()
+                row = con.execute("SELECT * FROM images WHERE lower(code)=lower(?)", (code,)).fetchone()
+                if not row:
+                    part = con.execute("SELECT key,g_number FROM parts WHERE lower(key)=lower(?)",
+                                       (code,)).fetchone()
+                    if part and part["g_number"]:
+                        row = con.execute("SELECT * FROM images WHERE lower(code)=lower(?)",
+                                          (part["g_number"],)).fetchone()
+                if row:
+                    image_path = DATA / "images" / row["filename"]
+                    if image_path.is_file():
+                        content_type = {".png": "image/png", ".jpg": "image/jpeg",
+                                        ".jpeg": "image/jpeg", ".webp": "image/webp"}.get(
+                                            image_path.suffix.lower(), "application/octet-stream")
+                        return self.send_inline(image_path.read_bytes(), content_type)
+                return _api_json(self, {"error": "image not found"}, 404)
             if not path.startswith("/api/") or path == "/":
                 payload = HTML.encode()
                 self.send_response(200)
@@ -2262,46 +3319,122 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/data":
                 edits = dict_rows(con.execute("SELECT * FROM edits ORDER BY id DESC LIMIT 100"))
                 raw = sorted(p.name for p in RAW.iterdir()) if RAW.is_dir() else []
+                image_folder, drawing_folder = ensure_watch_folders(con)
                 return _api_json(self, {"edits": edits, "raw": raw, "assemblies": dict_rows(
-                    con.execute("SELECT code FROM assemblies ORDER BY code"))})
+                    con.execute("SELECT code FROM assemblies ORDER BY code")),
+                    "watch": {"images_folder": str(image_folder), "drawings_folder": str(drawing_folder)},
+                    "unmatched_files": unmatched_folder_files(con)})
+            if path == "/api/app-settings":
+                image_folder, drawing_folder = ensure_watch_folders(con)
+                return _api_json(self, {"data_dir": str(DATA), "config_path": str(CONFIG_PATH),
+                                        "images_folder": str(image_folder), "drawings_folder": str(drawing_folder),
+                                        "one_pc_at_a_time": "Use one PC at a time with OneDrive or network storage."})
             if path == "/api/costing":
                 return _api_json(self, {"assemblies": dict_rows(con.execute("SELECT code FROM assemblies ORDER BY code")),
                                         "fx": dict_rows(con.execute("SELECT * FROM fx ORDER BY currency")),
                                         "destinations": dict_rows(con.execute("SELECT * FROM destinations ORDER BY id")),
-                                        "assembly_dest": dict_rows(con.execute("SELECT * FROM assembly_dest ORDER BY assembly_code,dest_id"))})
+                                        "assembly_dest": dict_rows(con.execute("SELECT * FROM assembly_dest ORDER BY assembly_code,dest_id")),
+                                        "parts": dict_rows(con.execute("SELECT key,part_number,g_number,description,classification "
+                                                                      "FROM parts ORDER BY key")),
+                                        "settings": cost_settings(con),
+                                        "fx_usd": dict_rows(con.execute("SELECT * FROM fx_usd ORDER BY currency"))})
+            if path == "/api/cost-flow":
+                code = clean(qs.get("code"))
+                scope = clean(qs.get("scope")) or "part"
+                destination = clean(qs.get("destination")).upper() or "AU"
+                result = evaluate_cost_product(con, code, scope, destination)
+                return _api_json(self, {"result": result, "flow": get_cost_flow(con, result["scope"], destination),
+                                        "settings": cost_settings(con, destination),
+                                        "fx": _cost_fx(con)})
+            if path == "/api/cost-impact":
+                key = clean(qs.get("part"))
+                if not con.execute("SELECT 1 FROM parts WHERE key=?", (key,)).fetchone():
+                    return _api_json(self, {"error": "part not found"}, 404)
+                return _api_json(self, {"where_used": part_where_used_costs(
+                    con, key, clean(qs.get("destination")).upper() or "AU")})
+            if path == "/api/cost-dashboard":
+                kind = clean(qs.get("kind")).lower() or "part"
+                if kind not in ("part", "assembly", "kit"):
+                    return _api_json(self, {"error": "kind must be part, assembly, or kit"}, 400)
+                destination = clean(qs.get("destination")).upper() or "AU"
+                rows = cost_dashboard_rows(con, kind, destination, qs.get("below_target") == "1",
+                                           qs.get("unpriced") == "1")
+                return _api_json(self, {"rows": rows, "kind": kind, "destination": destination,
+                                        "groups": sorted({row.get(qs.get("group_by", "")) or "Unassigned"
+                                                          for row in rows}) if qs.get("group_by") in
+                                        ("classification", "supplier") else []})
             if path == "/api/costing/order":
                 order = json.loads(qs.get("order", "{}"))
                 units = sum(max(number(quantity, 0) or 0, 0) for quantity in order.values())
                 if units <= 0:
                     return _api_json(self, {"error": "order has no positive quantity"}, 400)
-                destination_id = number(qs.get("destination"))
+                destination_value = clean(qs.get("destination"))
+                destination_id = number(destination_value)
                 destination = con.execute("SELECT * FROM destinations WHERE id=?", (destination_id,)).fetchone() \
-                    if destination_id else con.execute("SELECT * FROM destinations ORDER BY id LIMIT 1").fetchone()
+                    if destination_id is not None else None
+                if not destination:
+                    destination_name = {"AU": "Australia", "EU": "Europe", "US": "USA"}.get(
+                        destination_value.upper())
+                    destination = con.execute("SELECT * FROM destinations WHERE name=?",
+                                              (destination_name,)).fetchone() if destination_name else None
+                if not destination:
+                    destination = con.execute("SELECT * FROM destinations ORDER BY id LIMIT 1").fetchone()
                 if not destination:
                     return _api_json(self, {"error": "destination not found"}, 404)
                 fx = {row["currency"]: row["rate_to_aud"] for row in con.execute("SELECT * FROM fx")}
-                fx_buffer_pct = destination["fx_buffer_pct"] or 0
-                lines, labour, other = [], 0.0, []
+                exploded_lines, other_costs, labor_by_currency = [], [], {}
+                flow_total_usd, flow_missing = 0.0, []
                 for code, quantity in order.items():
-                    assembly = con.execute("SELECT * FROM assemblies WHERE code=?", (code,)).fetchone()
-                    if not assembly:
+                    quantity = max(number(quantity, 0) or 0, 0)
+                    if not quantity:
                         continue
-                    quantity = number(quantity, 0) or 0
-                    lines.extend([{**line, "qty": line["qty"] * quantity} for line in explode_bom(con, code)])
-                    labour_currency = (assembly["labour_currency"] or "AUD").upper()
-                    labour += (assembly["labour_hours"] or 0) * (assembly["labour_rate"] or 0) * \
-                        (fx.get(labour_currency, 0) or 0) * \
-                        (1 + fx_buffer_pct / 100 if labour_currency != "AUD" else 1) * quantity
-                    other.extend([{**row, "amount": (row["amount"] or 0) * quantity} for row in dict_rows(
-                        con.execute("SELECT * FROM assembly_other_costs WHERE assembly_code=?", (code,)))])
-                per_unit_lines = [{**line, "qty": line["qty"] / units} for line in lines]
-                per_unit_other = [{**row, "amount": (row["amount"] or 0) / units} for row in other]
-                result = landed_cost(exploded_lines=per_unit_lines, fx=fx, fx_buffer_pct=fx_buffer_pct,
-                                     labour_hours=1, labour_rate=labour / units, labour_currency="AUD",
-                                     other_costs=per_unit_other, destination=dict(destination), units=units)
+                    assembly = con.execute("SELECT type FROM assemblies WHERE code=?", (code,)).fetchone()
+                    if not assembly:
+                        flow_missing.append(f"{code}: assembly not found")
+                        continue
+                    record = con.execute("SELECT * FROM assemblies WHERE code=?", (code,)).fetchone()
+                    for line in explode_bom(con, code):
+                        line = dict(line)
+                        line["qty"] = (number(line.get("qty"), 0) or 0) * quantity / units
+                        exploded_lines.append(line)
+                    labor_amount = (number(record["labour_hours"], 0) or 0) * \
+                        (number(record["labour_rate"], 0) or 0) * quantity / units
+                    if labor_amount:
+                        currency = clean(record["labour_currency"] or "AUD").upper()
+                        labor_by_currency[currency] = labor_by_currency.get(currency, 0) + labor_amount
+                    for cost in dict_rows(con.execute(
+                            "SELECT name,amount,currency FROM assembly_other_costs WHERE assembly_code=?", (code,))):
+                        other_costs.append({**cost, "amount": (number(cost.get("amount"), 0) or 0) * quantity / units})
+                    scope = "kit" if clean(assembly["type"]).upper() == "KIT" else "assembly"
+                    try:
+                        flow_result = evaluate_cost_product(con, code, scope, "AU")
+                    except ValueError as exc:
+                        flow_missing.append(f"{code}: {exc}")
+                        continue
+                    if flow_result["landed_usd"] is None or flow_result["unpriced"]:
+                        flow_missing.append(f"{code}: {flow_result['missing_reason']}")
+                    else:
+                        flow_total_usd += quantity * flow_result["landed_usd"]
+                if len(labor_by_currency) == 1:
+                    labor_currency, labor_rate = next(iter(labor_by_currency.items()))
+                    labor_hours, labor_amount = 1, labor_rate
+                else:
+                    labor_hours, labor_amount, labor_currency = 0, 0, "AUD"
+                    other_costs.extend({"name": "Labour", "amount": amount, "currency": currency}
+                                       for currency, amount in labor_by_currency.items())
+                result = landed_cost(exploded_lines=exploded_lines, fx=fx,
+                                     fx_buffer_pct=float(destination["fx_buffer_pct"] or 0),
+                                     labour_hours=labor_hours, labour_rate=labor_amount,
+                                     labour_currency=labor_currency, other_costs=other_costs,
+                                     destination=dict(destination), units=units)
                 result["order_total"] = result["lines"]["landed"] * units
-                result["units"] = units
-                return _api_json(self, {"result": result, "destination": dict(destination)})
+                missing = flow_missing + [f"{line.get('part_key') or '(unknown)'}: {line['missing_reason']}"
+                                          for line in result["missing_prices"]]
+                usd_fx = _cost_fx(con)
+                return _api_json(self, {"units": units, "total_landed_usd": flow_total_usd
+                                        if not flow_missing else None,
+                                        "total_landed_aud": flow_total_usd / (usd_fx.get("AUD") or 1)
+                                        if not flow_missing else None, "missing": missing, "result": result})
             match = re.fullmatch(r"/api/costing/(.+)", path)
             if match:
                 code = unquote(match.group(1)).upper()
@@ -2347,12 +3480,17 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         con = db()
         try:
-            if path in ("/api/import/preview", "/api/files", "/api/fusion/compare"):
+            if path in ("/api/import/preview", "/api/files", "/api/fusion/compare", "/api/images/import"):
                 fields, upload = self.multipart()
                 if not upload:
                     return _api_json(self, {"error": "no file uploaded"}, 400)
                 name, content = upload
                 suffix = Path(name).suffix.lower()
+                if path == "/api/images/import":
+                    try:
+                        return _api_json(self, preview_image_upload(name, content, con))
+                    except (ValueError, zipfile.BadZipFile) as exc:
+                        return _api_json(self, {"error": str(exc)}, 400)
                 if path == "/api/fusion/compare":
                     code = clean(fields.get("assembly_code")).upper()
                     if not con.execute("SELECT 1 FROM assemblies WHERE code=?", (code,)).fetchone():
@@ -2386,12 +3524,53 @@ class Handler(BaseHTTPRequestHandler):
                     PREVIEWS[result["preview_id"]]["path"] = str(temp)
                     PREVIEWS[result["preview_id"]]["filename"] = name
                     return _api_json(self, result)
+                if mode == "cost_workbook":
+                    result = preview_cost_workbook(temp, con)
+                    result["filename"] = name
+                    PREVIEWS[result["preview_id"]]["filename"] = name
+                    return _api_json(self, result)
                 result = preview_import(temp, con, mode, clean(fields.get("assembly_code")))
                 result["filename"] = name
                 PREVIEWS[result["preview_id"]]["path"] = str(temp)
                 PREVIEWS[result["preview_id"]]["filename"] = name
                 return _api_json(self, result)
             body = self.body()
+            if path == "/api/images/commit":
+                return _api_json(self, commit_image_upload(clean(body.get("preview_id")), con))
+            if path == "/api/app-settings":
+                updated = {}
+                for key in ("images_folder", "drawings_folder"):
+                    if key in body:
+                        folder = str(Path(clean(body[key])).expanduser().resolve())
+                        Path(folder).mkdir(parents=True, exist_ok=True)
+                        con.execute("""INSERT INTO settings(key,value) VALUES(?,?)
+                            ON CONFLICT(key) DO UPDATE SET value=excluded.value""", (key, folder))
+                        updated[key] = folder
+                data_dir = None
+                if body.get("data_dir"):
+                    data_dir = write_data_dir_config(body["data_dir"], bool(body.get("copy_current")))
+                con.commit()
+                images_folder, drawings_folder = ensure_watch_folders(con)
+                return _api_json(self, {"ok": True, "data_dir": data_dir or str(DATA),
+                                        "images_folder": str(images_folder),
+                                        "drawings_folder": str(drawings_folder),
+                                        "restart_required": bool(data_dir), "updated": updated})
+            if path == "/api/folders/refresh":
+                try:
+                    return _api_json(self, scan_watched_folders(con))
+                except RuntimeError as exc:
+                    return _api_json(self, {"error": str(exc)}, 503)
+            if path == "/api/folder-map":
+                file_path = Path(clean(body.get("path"))).expanduser()
+                code = clean(body.get("assembly_code")).upper()
+                if not file_path.name or not con.execute("SELECT 1 FROM assemblies WHERE code=?", (code,)).fetchone():
+                    return _api_json(self, {"error": "Choose a file and a valid assembly."}, 400)
+                con.execute("""INSERT INTO folder_mappings(stem,assembly_code) VALUES(?,?)
+                    ON CONFLICT(stem) DO UPDATE SET assembly_code=excluded.assembly_code""",
+                            (file_path.stem, code))
+                con.execute("DELETE FROM folder_scan WHERE path=?", (str(file_path.resolve()),))
+                con.commit()
+                return _api_json(self, {"ok": True, "assembly_code": code})
             if path == "/api/drawings/preview":
                 code = clean(body.get("code")).upper()
                 assembly = con.execute("SELECT revision FROM assemblies WHERE code=?", (code,)).fetchone()
@@ -2463,7 +3642,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/import/commit":
                 pending = PREVIEWS.get(body["preview_id"], {})
                 source = pending.get("path")
-                result = commit_import(body["preview_id"], body.get("assemblies"), con)
+                result = commit_cost_workbook(body["preview_id"], con) if pending.get("mode") == "cost_workbook" \
+                    else commit_import(body["preview_id"], body.get("assemblies"), con)
                 if source and Path(source).name.startswith(".preview_"):
                     Path(source).unlink(missing_ok=True)
                 return _api_json(self, result)
@@ -2474,6 +3654,93 @@ class Handler(BaseHTTPRequestHandler):
                 if source and Path(source).name.startswith(".preview_"):
                     Path(source).unlink(missing_ok=True)
                 return _api_json(self, result)
+            if path == "/api/cost-flow":
+                scope = clean(body.get("scope")).lower()
+                destination = clean(body.get("destination")).upper()
+                blocks = body.get("blocks")
+                valid_types = {"exw", "markup", "fx", "labour", "packaging", "tooling", "freight_kg",
+                               "pct_of", "checkpoint", "children", "kit_labour", "fixed", "multiply"}
+                if scope not in ("part", "kit", "assembly") or destination not in ("AU", "US", "EU") or \
+                        not isinstance(blocks, list) or any(not isinstance(block, dict) or
+                        block.get("type") not in valid_types or not isinstance(block.get("params", {}), dict)
+                        for block in blocks):
+                    return _api_json(self, {"error": "invalid flow"}, 400)
+                normalized = [{"id": clean(block.get("id")) or uuid.uuid4().hex[:10],
+                               "type": block["type"], "label": clean(block.get("label")) or block["type"],
+                               "enabled": bool(block.get("enabled", True)), "params": block.get("params", {})}
+                              for block in blocks]
+                con.execute("""INSERT INTO cost_flows(scope,destination,blocks_json,updated) VALUES(?,?,?,?)
+                    ON CONFLICT(scope,destination) DO UPDATE SET blocks_json=excluded.blocks_json,updated=excluded.updated""",
+                            (scope, destination, json.dumps(normalized), now()))
+                con.commit()
+                return _api_json(self, {"ok": True, "flow": normalized})
+            if path == "/api/cost-setting":
+                key = clean(body.get("key"))
+                if key not in COST_SETTINGS_DEFAULTS:
+                    return _api_json(self, {"error": "setting is not editable"}, 400)
+                destination = clean(body.get("destination")).upper()
+                value = clean(body.get("value"))
+                if key != "approver_initials" and number(value) is None:
+                    return _api_json(self, {"error": "setting value must be numeric"}, 400)
+                if destination:
+                    if destination not in ("AU", "US", "EU"):
+                        return _api_json(self, {"error": "unknown destination"}, 400)
+                    con.execute("INSERT INTO destination_overrides(destination,key,value) VALUES(?,?,?) "
+                                "ON CONFLICT(destination,key) DO UPDATE SET value=excluded.value",
+                                (destination, key, value))
+                else:
+                    con.execute("INSERT INTO cost_settings(key,value) VALUES(?,?) "
+                                "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+                con.commit()
+                return _api_json(self, {"ok": True})
+            if path == "/api/fx-usd":
+                currency = clean(body.get("currency")).upper()
+                rate = number(body.get("usd_per_unit"))
+                if currency not in COST_FX_DEFAULTS or rate is None or rate < 0:
+                    return _api_json(self, {"error": "invalid USD FX rate"}, 400)
+                con.execute("""INSERT INTO fx_usd(currency,usd_per_unit,updated) VALUES(?,?,?)
+                    ON CONFLICT(currency) DO UPDATE SET usd_per_unit=excluded.usd_per_unit,
+                    updated=excluded.updated""", (currency, rate, now()))
+                con.commit()
+                return _api_json(self, {"ok": True})
+            if path == "/api/cost-input":
+                scope = clean(body.get("scope")).lower()
+                code, field = clean(body.get("code")), clean(body.get("field"))
+                if scope == "part":
+                    table, key_column = "parts", "key"
+                    allowed = {"exw_cny", "tool_cny", "moq", "labour_hours", "packaging_usd", "weight_kg",
+                               "hs_code", "duty_exempt", "web_rrp_aud", "po_value_usd_override",
+                               "landed_usd_override", "landed_checkpoint_usd_override", "cost_notes"}
+                elif scope in ("kit", "assembly"):
+                    table, key_column = "assemblies", "code"
+                    allowed = {"labour_cny", "packaging_usd", "weight_kg", "hs_code", "web_rrp_aud",
+                               "reference_landed_usd", "labour_hours"}
+                else:
+                    return _api_json(self, {"error": "invalid costing scope"}, 400)
+                if field not in allowed:
+                    return _api_json(self, {"error": "cost input is not editable"}, 400)
+                value = body.get("value")
+                numeric = {"exw_cny", "tool_cny", "moq", "labour_hours", "packaging_usd", "weight_kg",
+                           "duty_exempt", "web_rrp_aud", "po_value_usd_override", "landed_usd_override",
+                           "landed_checkpoint_usd_override", "labour_cny", "reference_landed_usd"}
+                if field in numeric:
+                    value = number(value) if clean(value) else None
+                if not con.execute(f"SELECT 1 FROM {table} WHERE {key_column}=?", (code,)).fetchone():
+                    return _api_json(self, {"error": "product not found"}, 404)
+                before = {}
+                if scope == "part":
+                    before = {row["code"]: row.get("landed_usd") for row in
+                              part_where_used_costs(con, code, "AU")}
+                con.execute(f"UPDATE {table} SET {field}=? WHERE {key_column}=?", (value, code))
+                impacts = []
+                if scope == "part":
+                    for row in part_where_used_costs(con, code, "AU"):
+                        previous, current = before.get(row["code"]), row.get("landed_usd")
+                        impacts.append({**row, "previous_landed_usd": previous,
+                                        "delta_usd": current - previous
+                                        if current is not None and previous is not None else None})
+                con.commit()
+                return _api_json(self, {"ok": True, "where_used_impact": impacts})
             if path == "/api/partsfinder/preview":
                 result = import_partsfinder(body["path"], con)
                 return _api_json(self, result)
@@ -2945,9 +4212,10 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--no-browser", action="store_true", help="Do not open a browser automatically")
     parser.add_argument("--port", type=int, default=PORT)
     args = parser.parse_args(argv)
-    for folder in (DATA, RAW, FILES, EXPORTS):
+    for folder in (DATA, RAW, FILES, EXPORTS, IMAGES):
         folder.mkdir(parents=True, exist_ok=True)
     con = db()
+    scan_watched_folders(con)
     con.close()
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     url = f"http://127.0.0.1:{args.port}/"

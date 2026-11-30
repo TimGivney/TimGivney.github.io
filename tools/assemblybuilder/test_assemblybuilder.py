@@ -4,6 +4,7 @@ import threading
 import tempfile
 import unittest
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.error import HTTPError
@@ -46,6 +47,17 @@ class AssemblyBuilderTests(unittest.TestCase):
                 return response.status, content
         except HTTPError as error:
             return error.code, error.read()
+
+    def test_concurrent_gets_and_post_use_independent_database_connections(self):
+        with self.http_server() as base:
+            with ThreadPoolExecutor(max_workers=21) as pool:
+                futures = [pool.submit(self.request, base, "GET", "/api/assemblies") for _ in range(20)]
+                futures.append(pool.submit(
+                    self.request, base, "POST", "/api/fx",
+                    {"currency": "CNY", "rate_to_aud": 0.15},
+                    {"Content-Type": "application/json", "X-PB-App": "1"}))
+                results = [future.result(timeout=20) for future in futures]
+        self.assertEqual([status for status, _ in results], [200] * 21)
 
     def add_assembly(self, code, lines):
         self.con.execute("INSERT INTO assemblies(code,name,type,revision) VALUES(?,?,?,?)",
@@ -170,6 +182,175 @@ class AssemblyBuilderTests(unittest.TestCase):
     def test_hardware_overage_rounds_up(self):
         self.assertEqual(ab.hardware_qty(5, "HW:M8", overage_pct=10), 6)
         self.assertEqual(ab.hardware_qty(5.2, "PB-1", overage_pct=10), 5.2)
+
+    def test_default_part_flow_matches_master_chain_and_applies_exemptions_and_overrides(self):
+        self.con.execute("""INSERT INTO parts(key,part_number,description,exw_cny,tool_cny,moq,
+            labour_hours,packaging_usd,weight_kg,duty_exempt,web_rrp_aud)
+            VALUES('PB-COST','PB-COST','Synthetic cost part',100,100,10,2,1,0.2,0,100)""")
+        self.con.commit()
+        result = ab.evaluate_cost_product(self.con, "PB-COST")
+        expected_po = (100 * 1.45 * 0.1503) + (2 * 7.5) + 1
+        expected_landed = expected_po + (100 * 1.15 * 0.1503 / 10) + (0.2 * 4)
+        expected_total = expected_landed * (1 + (7 + 3) / 100)
+        self.assertAlmostEqual(result["checkpoints"]["PO value"], expected_po)
+        self.assertAlmostEqual(result["checkpoints"]["Landed"], expected_landed)
+        self.assertAlmostEqual(result["landed_usd"], expected_total)
+        self.assertAlmostEqual(result["checkpoints"]["RRP"], expected_total * 2)
+
+        self.con.execute("UPDATE parts SET duty_exempt=1 WHERE key='PB-COST'")
+        self.con.commit()
+        exempt = ab.evaluate_cost_product(self.con, "PB-COST")
+        self.assertEqual(next(block["contribution"] for block in exempt["blocks"]
+                              if block["type"] == "pct_of" and block["label"] == "Duty"), 0)
+        self.con.execute("UPDATE parts SET po_value_usd_override=12.34,landed_usd_override=20 "
+                         "WHERE key='PB-COST'")
+        self.con.execute("INSERT INTO destination_overrides(destination,key,value) VALUES('US',"
+                         "'internal_markup_pct','50')")
+        self.con.commit()
+        overridden = ab.evaluate_cost_product(self.con, "PB-COST")
+        self.assertEqual(overridden["checkpoints"]["PO value"], 12.34)
+        self.assertEqual(overridden["landed_usd"], 20)
+        us = ab.evaluate_cost_product(self.con, "PB-COST", destination="US")
+        self.assertAlmostEqual(next(block["value_after"] for block in us["blocks"]
+                                    if block["type"] == "markup"), 150)
+
+    def test_kit_and_assembly_flows_roll_up_children(self):
+        self.con.execute("""INSERT INTO parts(key,part_number,description,exw_cny,labour_hours,weight_kg)
+                            VALUES('PB-ROLL','PB-ROLL','Synthetic roll-up part',10,0,0)""")
+        self.con.execute("INSERT INTO assemblies(code,name,type,labour_cny) VALUES('KIT-ROLL','Kit','KIT',20)")
+        self.con.execute("INSERT INTO assemblies(code,name,type,labour_cny,labour_hours,packaging_usd,weight_kg) "
+                         "VALUES('ASM-ROLL','Assembly','ASSEMBLY',20,2,2,0.5)")
+        self.con.execute("INSERT INTO bom_lines(assembly_code,item,qty,part_key) VALUES('KIT-ROLL','1',2,'PB-ROLL')")
+        self.con.execute("INSERT INTO bom_lines(assembly_code,item,qty,part_key) VALUES('ASM-ROLL','1',3,'PB-ROLL')")
+        self.con.commit()
+        part = ab.evaluate_cost_product(self.con, "PB-ROLL")
+        kit = ab.evaluate_cost_product(self.con, "KIT-ROLL", "kit")
+        self.assertAlmostEqual(kit["landed_usd"], 2 * part["landed_usd"] + 20 * 0.1503)
+        assembly = ab.evaluate_cost_product(self.con, "ASM-ROLL", "assembly")
+        expected_po = 3 * part["po_value_usd"] + (20 * 0.1503) + 2
+        expected_landed = expected_po + 0.5 * 4
+        self.assertAlmostEqual(assembly["po_value_usd"], expected_po)
+        self.assertAlmostEqual(assembly["landed_usd"], expected_landed * 1.10)
+
+    def test_cost_flow_api_saves_flow_and_recomputes_inputs(self):
+        self.con.execute("INSERT INTO parts(key,part_number,description,exw_cny) "
+                         "VALUES('PB-API','PB-API','Synthetic API part',10)")
+        self.con.commit()
+        blocks = [
+            {"id": "raw", "type": "exw", "label": "EXW", "enabled": True, "params": {}},
+            {"id": "fx", "type": "fx", "label": "FX", "enabled": True, "params": {"from": "CNY"}},
+            {"id": "landed", "type": "checkpoint", "label": "Total landed", "enabled": True,
+             "params": {"name": "Total landed"}},
+        ]
+        with self.http_server() as base:
+            status, _ = self.request(base, "POST", "/api/cost-flow",
+                                     {"scope": "part", "destination": "AU", "blocks": blocks},
+                                     {"Content-Type": "application/json", "X-PB-App": "1"})
+            self.assertEqual(status, 200)
+            status, content = self.request(base, "GET", "/api/cost-flow?code=PB-API&scope=part&destination=AU")
+            self.assertEqual(status, 200)
+            result = json.loads(content)["result"]
+            self.assertAlmostEqual(result["landed_usd"], 10 * 0.1503)
+            status, _ = self.request(base, "POST", "/api/cost-input",
+                                     {"scope": "part", "code": "PB-API", "field": "exw_cny", "value": 20},
+                                     {"Content-Type": "application/json", "X-PB-App": "1"})
+            self.assertEqual(status, 200)
+            status, content = self.request(base, "GET", "/api/cost-flow?code=PB-API&scope=part&destination=AU")
+        self.assertEqual(status, 200)
+        self.assertAlmostEqual(json.loads(content)["result"]["landed_usd"], 20 * 0.1503)
+
+    def test_cost_workbook_import_is_idempotent(self):
+        wb = openpyxl.Workbook()
+        master = wb.active
+        master.title = "Master"
+        master.append(["PartsBender Cost Workbook"])
+        master.append([])
+        master.append([])
+        master.append([])
+        master.append([])
+        master.append([])
+        master.append([])
+        master.append([])
+        master.append([])
+        master.append([])
+        master.append(["Part Number", "Drawing Number", "PartsBender Description", "HS Code",
+                       "Packaged Weight kg", "Classification", "Classification Description",
+                       "Pattern/Die/Tool Cost CNY", "MoQ", "Cost/Unit EXW China CNY",
+                       "Labour China Hours", "Packaging China USD", "PB PO Unit Value USD",
+                       "Landed Cost/Unit USD", "Total Landed Cost/Unit USD", "RRP Web AUD"])
+        master.append(["G-SYN-001", "PB-SYN-001", "Synthetic imported part", "1234.56", 0.5,
+                       "Synthetic classification", "", 10, 2, 20, 1, 0.5, 15, 18, 22, 90])
+        kits = wb.create_sheet("Kits_Sell")
+        kits.append(["Synthetic kit sales"])
+        kits.append(["Part Number", "Drawing Number", "Description", "Material", "Qty",
+                     "Labour + Packaging CNY", "Total Landed Cost USD", "Landed Total Cost Kit AUD", "RRP AUD"])
+        kits.append(["KIT-SYN-001", "KIT-SYN-001", "Synthetic kit", "", 1, 25, 80, 100, 120])
+        assemblies = wb.create_sheet("Assembly_Sell")
+        assemblies.append(["Synthetic assembly sales"])
+        assemblies.append(["Part Number", "Drawing Number", "PartsBender Description", "HS Code",
+                           "Packaged Weight kg", "Total Landed Cost/Unit USD", "RRP Web AUD"])
+        assemblies.append(["ASM-SYN-001", "DWG-SYN-001", "Synthetic assembly", "9876.54", 2, 80, 180])
+        path = Path(self.temp.name) / "cost-import-synthetic.xlsx"
+        wb.save(path)
+
+        preview = ab.preview_cost_workbook(path, self.con)
+        self.assertEqual((preview["counts"]["parts"], preview["counts"]["kits"],
+                          preview["counts"]["assemblies"]), (1, 1, 1))
+        ab.commit_cost_workbook(preview["preview_id"], self.con)
+        part = self.con.execute("SELECT * FROM parts WHERE key='PB-SYN-001'").fetchone()
+        self.assertEqual(part["g_number"], "G-SYN-001")
+        self.assertEqual((part["exw_cny"], part["tool_cny"], part["moq"], part["po_value_usd_override"],
+                          part["landed_checkpoint_usd_override"], part["landed_usd_override"]),
+                         (20, 10, 2, 15, 18, 22))
+        self.assertEqual(self.con.execute("SELECT type FROM assemblies WHERE code='KIT-SYN-001'").fetchone()[0],
+                         "KIT")
+        self.assertAlmostEqual(self.con.execute(
+            "SELECT reference_landed_usd FROM assemblies WHERE code='KIT-SYN-001'").fetchone()[0],
+            80)
+        second = ab.preview_cost_workbook(path, self.con)
+        self.assertEqual(second["counts"]["changed"], 0)
+        self.assertEqual((second["counts"]["parts"], second["counts"]["kits"],
+                          second["counts"]["assemblies"]), (0, 0, 0))
+
+    def test_catalogue_pdf_extracts_native_product_image_idempotently(self):
+        try:
+            import pymupdf
+        except ImportError:
+            self.skipTest("PyMuPDF unavailable")
+        self.con.execute("INSERT INTO parts(key,g_number,part_number,description) "
+                         "VALUES('PB-IMG-001','G-IMG-001','PB-IMG-001','Synthetic image part')")
+        document = pymupdf.open()
+        page = document.new_page(width=300, height=300)
+        page.insert_text((30, 35), "PART NO PB-IMG-001", fontsize=10)
+        pixmap = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 8, 8), False)
+        pixmap.clear_with(0x336699)
+        page.insert_image(pymupdf.Rect(30, 60, 130, 160), stream=pixmap.tobytes("png"))
+        path = Path(self.temp.name) / "catalogue-synthetic.pdf"
+        document.save(path)
+        document.close()
+
+        first = ab.extract_catalogue_images(path, self.con)
+        row = self.con.execute("SELECT * FROM images WHERE code='PB-IMG-001'").fetchone()
+        self.assertEqual(first["added"], 1)
+        self.assertTrue((ab.IMAGES / row["filename"]).is_file())
+        second = ab.extract_catalogue_images(path, self.con)
+        self.assertEqual(second["unchanged"], 1)
+
+    def test_watched_folder_scan_is_idempotent(self):
+        try:
+            import pymupdf
+        except ImportError:
+            self.skipTest("PyMuPDF unavailable")
+        self.con.execute("INSERT INTO parts(key,description) VALUES('PB-WATCH-001','Synthetic watched part')")
+        ab.IMAGES_IN.mkdir(parents=True, exist_ok=True)
+        pixmap = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 8, 8), False)
+        pixmap.clear_with(0x996633)
+        (ab.IMAGES_IN / "PB-WATCH-001.png").write_bytes(pixmap.tobytes("png"))
+        first = ab.scan_watched_folders(self.con)
+        self.assertEqual(first["new_images"], 1)
+        second = ab.scan_watched_folders(self.con)
+        self.assertEqual(second["new_images"], 0)
+        self.assertEqual(second["skipped"], 1)
 
     def _workbook(self, qty=2, description="Pump seal"):
         wb = openpyxl.Workbook()
