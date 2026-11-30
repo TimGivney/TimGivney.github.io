@@ -628,6 +628,24 @@ class AssemblyBuilderTests(unittest.TestCase):
         third = ab.preview_cost_workbook(sparse_path, self.con)
         self.assertEqual(third["counts"]["changed"], 0)
 
+    def test_cost_workbook_without_drawing_number_preserves_part_number(self):
+        self.con.execute("""INSERT INTO parts(key,part_number,g_number,exw_cny)
+                            VALUES('G-SYN-DRAWING','PB-KEEP','G-SYN-DRAWING',10)""")
+        self.con.commit()
+
+        workbook = openpyxl.Workbook()
+        master = workbook.active
+        master.title = "Master"
+        master.append(["Part Number", "EXW CNY"])
+        master.append(["G-SYN-DRAWING", 20])
+        path = Path(self.temp.name) / "cost-no-drawing-number.xlsx"
+        workbook.save(path)
+
+        preview = ab.preview_cost_workbook(path, self.con)
+        ab.commit_cost_workbook(preview["preview_id"], self.con)
+        part = self.con.execute("SELECT part_number,exw_cny FROM parts WHERE key='G-SYN-DRAWING'").fetchone()
+        self.assertEqual(tuple(part), ("PB-KEEP", 20))
+
     def test_catalogue_pdf_extracts_native_product_image_idempotently(self):
         try:
             import pymupdf

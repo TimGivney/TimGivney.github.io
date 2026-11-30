@@ -1252,7 +1252,7 @@ def parse_cost_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
             }
             record["_provided_fields"] = {
                 field for field, index in {
-                    "part_number": drawing_col if drawing_col is not None else part_col,
+                    "part_number": drawing_col,
                     "g_number": part_col,
                     "description": desc_col,
                     "classification": classification_col,
