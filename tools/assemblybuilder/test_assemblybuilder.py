@@ -444,6 +444,60 @@ class AssemblyBuilderTests(unittest.TestCase):
         parent_row = next(row for row in ab.dashboard_rows(self.con) if row["code"] == "ASM-PARENT")
         self.assertTrue(parent_row["resend_needed"])
 
+    def test_dashboard_keeps_healthy_rows_when_one_bom_has_a_cycle(self):
+        self.add_assembly("CYCLE-A", [{"key": "CYCLE-B", "part": "CYCLE-B", "qty": 1}])
+        self.add_assembly("CYCLE-B", [{"key": "CYCLE-A", "part": "CYCLE-A", "qty": 1}])
+        self.add_assembly("HEALTHY", [])
+        rows = {row["code"]: row for row in ab.dashboard_rows(self.con)}
+        self.assertEqual(rows["CYCLE-A"]["status"], "cycle")
+        self.assertIn("cycle detected", rows["CYCLE-A"]["cycle_error"])
+        self.assertIn("HEALTHY", rows)
+
+    def test_renamed_part_export_reimports_without_changes_and_keeps_prices(self):
+        self.con.execute("INSERT INTO parts(key,part_number,description,material,supplier) "
+                         "VALUES('PB-OLD','PB-OLD','Rotor','Steel','Supplier')")
+        self.add_assembly("ASM-RENAME", [{"key": "PB-OLD", "part": "PB-OLD", "item": "1",
+                                         "qty": 2, "description": "Rotor", "material": "Steel"}])
+        ab.insert_part_cost(self.con, "PB-OLD", 12, "AUD", "Supplier", 1, "2025-10-01", "Manual")
+        new_key = ab.part_key("PB-NEW", "Rotor")
+        self.con.execute("UPDATE parts SET key=?,part_number='PB-NEW' WHERE key='PB-OLD'", (new_key,))
+        self.con.execute("UPDATE bom_lines SET part_key=?,part_number_raw='PB-NEW' WHERE part_key='PB-OLD'",
+                         (new_key,))
+        self.con.execute("UPDATE part_costs SET part_key=? WHERE part_key='PB-OLD'", (new_key,))
+        self.con.commit()
+        path = Path(self.temp.name) / "renamed.xlsx"
+        path.write_bytes(ab.workbook_export(self.con))
+        preview = ab.preview_import(path, self.con)
+        self.assertEqual(preview["counts"], {"assemblies": 1, "parts": 0, "prices": 0, "lines": 0, "flags": 0})
+        self.assertEqual(ab.latest_cost(self.con, new_key)["unit_cost"], 12)
+
+    def test_title_block_revision_wins_and_kits_skip_drawing_checks(self):
+        try:
+            import pymupdf
+        except ImportError:
+            self.skipTest("PyMuPDF unavailable")
+        document = pymupdf.open()
+        page = document.new_page(width=300, height=200)
+        page.insert_text((180, 180), "REVISION")
+        page.insert_text((220, 170), "F")
+        folder = ab.FILES / "ASM-TITLE"
+        folder.mkdir(parents=True)
+        source = folder / "title.pdf"
+        source.write_bytes(document.tobytes())
+        document.close()
+        self.con.execute("INSERT INTO assemblies(code,name,type,revision) VALUES('ASM-TITLE','Title','ASSEMBLY','F')")
+        self.con.execute("INSERT INTO files(assembly_code,kind,filename,stored_path,revision) "
+                         "VALUES('ASM-TITLE','Drawing','Title REV A.pdf',?,'A')",
+                         (str(source.relative_to(ab.DATA)),))
+        self.con.execute("INSERT INTO assemblies(code,name,type,revision) VALUES('KIT-TITLE','Kit','KIT','A')")
+        self.con.commit()
+        drawing = ab.latest_file_revision(self.con, "ASM-TITLE", "DRAWING")
+        self.assertEqual(drawing["revision"], "F")
+        self.assertFalse({"missing_drawing", "missing_production_pack"} &
+                         {row["check"] for row in ab.bom_check(self.con, "KIT-TITLE")})
+        kit = next(row for row in ab.dashboard_rows(self.con) if row["code"] == "KIT-TITLE")
+        self.assertEqual((kit["drawing_rev"], kit["pack_rev"], kit["status"]), ("n/a", "n/a", "green"))
+
     def test_issue_hash_tracks_part_master_description(self):
         self.con.execute("INSERT INTO assemblies(code,name,type,revision) VALUES('ASM-HASH','Hash','ASSEMBLY','A')")
         self.con.execute("INSERT INTO parts(key,part_number,description,g_number,material) "
@@ -677,14 +731,15 @@ class AssemblyBuilderTests(unittest.TestCase):
         document = pymupdf.open()
         page = document.new_page(width=600, height=600)
 
-        def draw_table(top, items):
+        def draw_table(top, items, header_bottom=False):
             xs, ys = [40, 90, 140, 230, 420], [top, top + 20, top + 40, top + 60]
             for x in xs:
                 page.draw_line((x, ys[0]), (x, ys[-1]), color=(0, 0, 0), width=0.6)
             for y in ys:
                 page.draw_line((xs[0], y), (xs[-1], y), color=(0, 0, 0), width=0.6)
-            rows = [["Item", "Qty", "Part Number", "Description"],
-                    *[[item, str(int(item)), f"PB-{item}", f"Part {item}"] for item in items]]
+            data = [[item, str(int(item)), f"PB-{item}", f"Part {item}"] for item in items]
+            rows = [*data, ["Item", "Qty", "Part Number", "Description"]] if header_bottom else \
+                [["Item", "Qty", "Part Number", "Description"], *data]
             for row_index, row in enumerate(rows):
                 for column, value in enumerate(row):
                     page.insert_textbox(pymupdf.Rect(xs[column] + 2, ys[row_index] + 2,
@@ -692,7 +747,7 @@ class AssemblyBuilderTests(unittest.TestCase):
                                         value, fontsize=7, fontname="helv")
 
         draw_table(70, ["1", "2"])
-        draw_table(180, ["3", "4"])
+        draw_table(180, ["3", "4"], header_bottom=True)
         pdf_data = document.tobytes()
         document.close()
         self.add_assembly("ASM-SPLIT", [
