@@ -202,8 +202,12 @@ class AssemblyBuilderTests(unittest.TestCase):
         exempt = ab.evaluate_cost_product(self.con, "PB-COST")
         self.assertEqual(next(block["contribution"] for block in exempt["blocks"]
                               if block["type"] == "pct_of" and block["label"] == "Duty"), 0)
-        self.con.execute("UPDATE parts SET po_value_usd_override=12.34,landed_usd_override=20 "
-                         "WHERE key='PB-COST'")
+        self.con.execute("UPDATE parts SET po_value_usd_override=12.34 WHERE key='PB-COST'")
+        self.con.commit()
+        po_overridden = ab.evaluate_cost_product(self.con, "PB-COST")
+        self.assertEqual(po_overridden["checkpoints"]["PO value"], 12.34)
+        self.assertAlmostEqual(po_overridden["checkpoints"]["Landed"], expected_landed)
+        self.con.execute("UPDATE parts SET landed_usd_override=20 WHERE key='PB-COST'")
         self.con.execute("INSERT INTO destination_overrides(destination,key,value) VALUES('US',"
                          "'internal_markup_pct','50')")
         self.con.commit()
@@ -213,6 +217,90 @@ class AssemblyBuilderTests(unittest.TestCase):
         us = ab.evaluate_cost_product(self.con, "PB-COST", destination="US")
         self.assertAlmostEqual(next(block["value_after"] for block in us["blocks"]
                                     if block["type"] == "markup"), 150)
+
+    def test_cost_workbook_maps_moq_separates_shared_pb_and_routes_assembly_rows(self):
+        self.con.execute("""INSERT INTO parts(key,part_number,g_number,description)
+                            VALUES('PB-SHARED','PB-SHARED','G-SHARED','Existing shared-PB part')""")
+        self.add_assembly("ASM-USE", [{"key": "PB-SHARED", "part": "PB-SHARED", "item": "1", "qty": 1}])
+        self.con.execute("INSERT INTO parts(key,part_number) VALUES('KIT-OLD','KIT-OLD')")
+        self.con.execute("INSERT INTO parts(key,part_number,description) VALUES('ASM-USED','ASM-USED','Legacy assembly row')")
+        self.con.execute("INSERT INTO bom_lines(assembly_code,item,qty,part_key,part_number_raw) "
+                         "VALUES('ASM-USE','2',1,'ASM-USED','ASM-USED')")
+        workbook = openpyxl.Workbook()
+        master = workbook.active
+        master.title = "Master"
+        master.append(["Part Number", "Drawing Number", "Description", "HS Code", "Weight kg",
+                       "Tool Cost CNY", "Armortise Per MOQ USD", "MoQ", "EXW China CNY",
+                       "Labour China Hours", "Packaging USD", "PB PO Value USD",
+                       "Landed Cost/Unit USD", "Total Landed Cost/Unit USD", "RRP Web AUD"])
+        master.append(["G-SHARED", "PB-SHARED", "First shared row", "HS1", 0.5,
+                       10, 999, 3, 10, 1, 0.25, None, None, None, 100])
+        master.append(["G-OTHER", "PB-SHARED", "Second shared part", "HS2", 0.8,
+                       40, 888, 5, 15, 2, 0.5, None, None, None, 120])
+        master.append(["G-SHARED", "PB-SHARED", "Last shared row", "HS1", 0.6,
+                       60, 777, 4, 20, 3, 0.75, None, None, None, 150])
+        master.append(["ASM-900", "ASM-DWG", "Synthetic assembly", "HS9", 8,
+                       None, None, None, 300, 4, None, 44.5, 50, 55, 180])
+        master["N5"] = "=M5+X5"
+        master.append(["KIT-900", "", "Synthetic kit row", "", None,
+                       None, None, None, 1, None, None, None, None, None, None])
+        path = Path(self.temp.name) / "synthetic-cost.xlsx"
+        workbook.save(path)
+
+        preview = ab.preview_cost_workbook(path, self.con)
+        self.assertEqual(preview["counts"]["master_rows"], 3)
+        self.assertGreaterEqual(preview["counts"]["flags"], 2)
+        ab.commit_cost_workbook(preview["preview_id"], self.con)
+
+        shared = self.con.execute("SELECT * FROM parts WHERE key='PB-SHARED'").fetchone()
+        other = self.con.execute("SELECT * FROM parts WHERE key='G-OTHER'").fetchone()
+        self.assertEqual((shared["g_number"], shared["moq"], shared["tool_cny"], shared["exw_cny"]),
+                         ("G-SHARED", 3, 10, 10))
+        self.assertEqual(shared["description"], "Existing shared-PB part")
+        self.assertEqual((other["g_number"], other["part_number"], other["moq"]), ("G-OTHER", "PB-SHARED", 5))
+        self.assertIsNone(self.con.execute("SELECT 1 FROM parts WHERE key IN ('ASM-900','KIT-900')").fetchone())
+        self.assertIsNone(self.con.execute("SELECT 1 FROM parts WHERE key='KIT-OLD'").fetchone())
+        self.assertIsNotNone(self.con.execute("SELECT 1 FROM parts WHERE key='ASM-USED'").fetchone())
+        assembly = self.con.execute("""SELECT exw_cny,weight_kg,hs_code,po_value_usd_override,
+                                      landed_checkpoint_usd_override,web_rrp_aud,duty_exempt
+                                      FROM assemblies WHERE code='ASM-900'""").fetchone()
+        self.assertEqual(tuple(assembly), (300, 8, "HS9", 44.5, 50, 180, 1))
+        issues = [row["issue"] for row in self.con.execute(
+            "SELECT issue FROM flags WHERE assembly_code='ASM-USE'")]
+        self.assertTrue(any("duplicate row in cost sheet" in issue and
+                            "using row 2 with lower EXW CNY" in issue for issue in issues))
+        self.assertTrue(any("PB-SHARED shared by G-OTHER, G-SHARED" in issue and
+                            "use G-SHARED of existing part" in issue for issue in issues))
+        all_flags = [row["issue"] for row in self.con.execute("SELECT issue FROM flags")]
+        self.assertTrue(any("Assembly row: ASM-USED is retained" in issue for issue in all_flags))
+        self.assertTrue(any("existing \"Existing shared-PB part\"" in issue and
+                            "cost sheet \"First shared row\"" in issue for issue in all_flags))
+
+        second = ab.preview_cost_workbook(path, self.con)
+        self.assertEqual(second["counts"]["changed"], 0, second["changes"])
+
+    def test_cost_import_flags_pb_collision_with_existing_bom_identity(self):
+        self.con.execute("INSERT INTO parts(key,part_number,g_number,description) "
+                         "VALUES('G-EXISTING','PB-720-8MGT-15-G','G-EXISTING','Existing belt')")
+        self.con.execute("INSERT INTO assemblies(code,name,type) VALUES('ASM-COLLISION','Collision','ASSEMBLY')")
+        self.con.execute("INSERT INTO bom_lines(assembly_code,item,qty,part_key,part_number_raw) "
+                         "VALUES('ASM-COLLISION','1',1,'G-EXISTING','PB-720-8MGT-15-G')")
+        self.con.commit()
+        workbook = openpyxl.Workbook()
+        master = workbook.active
+        master.title = "Master"
+        master.append(["Part Number", "Drawing Number", "Description", "EXW China CNY", "MoQ"])
+        master.append(["G-NEW", "PB-720-8MGT-15-G", "New clamp", 10, 1])
+        path = Path(self.temp.name) / "shared-pb-existing.xlsx"
+        workbook.save(path)
+
+        preview = ab.preview_cost_workbook(path, self.con)
+        collision = next(flag for flag in preview["changes"]["flags"]
+                         if "PB-720-8MGT-15-G shared by" in flag["issue"])
+        self.assertEqual(collision["assembly_code"], "ASM-COLLISION")
+        self.assertIn("G-EXISTING, G-NEW", collision["issue"])
+        self.assertIn("use G-EXISTING of existing part", collision["issue"])
+        self.assertEqual(preview["changes"]["parts"][0]["key"], "G-NEW")
 
     def test_kit_and_assembly_flows_roll_up_children(self):
         self.con.execute("""INSERT INTO parts(key,part_number,description,exw_cny,labour_hours,weight_kg)
@@ -231,6 +319,86 @@ class AssemblyBuilderTests(unittest.TestCase):
         expected_landed = expected_po + 0.5 * 4
         self.assertAlmostEqual(assembly["po_value_usd"], expected_po)
         self.assertAlmostEqual(assembly["landed_usd"], expected_landed * 1.10)
+        self.assertTrue(assembly["fallback_from_bom"])
+        assembly_dashboard = next(row for row in ab.cost_dashboard_rows(self.con, "assembly", "AU")
+                                  if row["code"] == "ASM-ROLL")
+        self.assertIsNone(assembly_dashboard["china_price_usd"])
+        self.assertAlmostEqual(assembly_dashboard["landed_usd"], assembly["landed_usd"])
+        self.con.execute("UPDATE assemblies SET exw_cny=100,reference_landed_usd=25 WHERE code='ASM-ROLL'")
+        self.con.commit()
+        china = ab.evaluate_cost_product(self.con, "ASM-ROLL", "assembly")
+        bom = ab.evaluate_cost_product(self.con, "ASM-ROLL", "assembly_bom")
+        dashboard = next(row for row in ab.cost_dashboard_rows(self.con, "assembly", "AU")
+                         if row["code"] == "ASM-ROLL")
+        self.assertFalse(china["fallback_from_bom"])
+        self.assertNotEqual(china["landed_usd"], bom["landed_usd"])
+        self.assertAlmostEqual(dashboard["china_price_usd"], china["po_value_usd"])
+        self.assertAlmostEqual(dashboard["bom_rollup_usd"], bom["landed_usd"])
+        self.assertAlmostEqual(dashboard["your_figure_usd"], 25)
+
+    def test_assembly_reference_landed_and_margin_toggle_to_calculated(self):
+        self.con.execute("""INSERT INTO assemblies
+            (code,name,type,exw_cny,weight_kg,reference_landed_usd,web_rrp_aud)
+            VALUES('ASM-REF','Reference assembly','ASSEMBLY',100,0,150,400)""")
+        self.con.commit()
+        reference = ab.evaluate_cost_product(self.con, "ASM-REF", "assembly")
+        self.assertEqual(reference["landed_usd"], 150)
+        self.assertAlmostEqual(reference["web"]["margin_pct"], (1 - 150 / 0.68 / 400) * 100)
+        calculated = reference["calculated_landed_usd"]
+        self.assertNotEqual(calculated, 150)
+        self.con.execute("""INSERT INTO cost_override_choices
+            (product_scope,product_code,checkpoint,use_calculated) VALUES('assembly','ASM-REF','Total landed',1)""")
+        self.con.commit()
+        selected = ab.evaluate_cost_product(self.con, "ASM-REF", "assembly")
+        self.assertAlmostEqual(selected["landed_usd"], calculated)
+        self.assertAlmostEqual(selected["web"]["margin_pct"], (1 - calculated / 0.68 / 400) * 100)
+
+    def test_assembly_typed_landed_checkpoint_duty_exempt_applies_hedge_only(self):
+        self.con.execute("""INSERT INTO assemblies
+            (code,name,type,exw_cny,weight_kg,landed_checkpoint_usd_override,duty_exempt)
+            VALUES('ASM-V','Typed V','ASSEMBLY',100,0,660,1)""")
+        self.con.commit()
+        result = ab.evaluate_cost_product(self.con, "ASM-V", "assembly")
+        self.assertAlmostEqual(result["landed_usd"], 660 * 1.03)
+
+    def test_assembly_without_bom_is_unpriced_not_zero(self):
+        self.con.execute("INSERT INTO assemblies(code,name,type) VALUES('ASM-EMPTY','Empty assembly','ASSEMBLY')")
+        self.con.commit()
+        with self.http_server() as base:
+            status, content = self.request(
+                base, "GET", "/api/cost-flow?code=ASM-EMPTY&scope=assembly&destination=AU")
+        result = json.loads(content)["result"]
+        self.assertEqual(status, 200, content)
+        self.assertTrue(result["unpriced"])
+        self.assertTrue(result["no_bom"])
+        self.assertIsNone(result["china_price_usd"])
+        self.assertIsNone(result["bom_rollup_usd"])
+        dashboard_row = next(row for row in ab.cost_dashboard_rows(self.con, "assembly", "AU")
+                             if row["code"] == "ASM-EMPTY")
+        self.assertTrue(dashboard_row["bom_rollup_no_bom"])
+        self.assertIsNone(dashboard_row["bom_rollup_usd"])
+
+    def test_cost_import_flags_kit_component_quantity_differences(self):
+        self.con.execute("INSERT INTO parts(key,part_number,g_number,description,exw_cny) "
+                         "VALUES('G-KIT','PB-KIT','G-KIT','Kit child',10)")
+        self.con.execute("INSERT INTO assemblies(code,name,type) VALUES('KIT-QTY','Kit','KIT')")
+        self.con.execute("INSERT INTO bom_lines(assembly_code,item,qty,part_key) VALUES('KIT-QTY','1',2,'G-KIT')")
+        self.con.commit()
+        workbook = openpyxl.Workbook()
+        master = workbook.active
+        master.title = "Master"
+        master.append(["Part Number", "Drawing Number", "Description", "EXW China CNY", "MoQ"])
+        master.append(["G-KIT", "PB-KIT", "Kit child", 10, 1])
+        kits = workbook.create_sheet("Kits_Sell")
+        kits.append(["Part Number", "Qty", "Description", "Labour+Packaging CNY", "RRP AUD",
+                     "Total Landed USD", "Landed Total Cost AUD"])
+        kits.append(["KIT-QTY", None, "Kit quantity test", 0, 100, 10, 15.09])
+        kits.append(["G-KIT", 4, "Kit child", None, None, None, None])
+        path = Path(self.temp.name) / "kit-quantities.xlsx"
+        workbook.save(path)
+        preview = ab.preview_cost_workbook(path, self.con)
+        self.assertTrue(any("qty sheet 4 vs app 2" in flag["issue"]
+                            for flag in preview["changes"]["flags"]))
 
     def test_cost_flow_api_saves_flow_and_recomputes_inputs(self):
         self.con.execute("INSERT INTO parts(key,part_number,description,exw_cny) "
@@ -258,6 +426,60 @@ class AssemblyBuilderTests(unittest.TestCase):
             status, content = self.request(base, "GET", "/api/cost-flow?code=PB-API&scope=part&destination=AU")
         self.assertEqual(status, 200)
         self.assertAlmostEqual(json.loads(content)["result"]["landed_usd"], 20 * 0.1503)
+
+    def test_local_supply_is_neither_unpriced_nor_missing_price(self):
+        self.con.execute("""INSERT INTO parts(key,part_number,g_number,description,local_supply,web_rrp_aud)
+                            VALUES('G-LOCAL','', 'G-LOCAL','Local part',1,100)""")
+        self.add_assembly("ASM-LOCAL", [{"key": "G-LOCAL", "part": "", "item": "1", "qty": 1}])
+        result = ab.evaluate_cost_product(self.con, "G-LOCAL", "part")
+        self.assertTrue(result["local_supply"])
+        self.assertFalse(result["unpriced"])
+        self.assertIsNone(result["landed_usd"])
+        self.assertIsNone(result["web"]["margin_pct"])
+        findings = ab.bom_check(self.con, "ASM-LOCAL")
+        self.assertFalse(any(item["check"] == "missing_price" for item in findings))
+
+    def test_cost_import_drops_wrong_drawing_and_detects_local_supply_comment(self):
+        from openpyxl.comments import Comment
+        wb = openpyxl.Workbook()
+        master = wb.active
+        master.title = "Master"
+        for column, header in {1: "Part Number", 2: "Drawing Number", 3: "PartsBender Description",
+                               13: "Cost/Unit EXW China CNY", 15: "45% Mark Up",
+                               22: "Total Landed Cost/Unit USD", 23: "RRP Web AUD",
+                               31: "Cost Notes"}.items():
+            master.cell(1, column, header)
+        master.cell(2, 1, "G20C26-0001-SS1")
+        master.cell(2, 2, "B-720-8MGT-15-G")
+        master.cell(2, 3, "Clamp Hose")
+        master.cell(2, 13, 2)
+        master.cell(2, 22, 4)
+        master.cell(3, 1, "G-LOCAL")
+        master.cell(3, 13, None)
+        master.cell(3, 15, 162.5)
+        master.cell(3, 31).comment = Comment("Sourced in Australia", "Test")
+        master.cell(4, 1, "KIT-G6C34-0001")
+        master.cell(4, 13, 32.5)
+        self.con.execute("INSERT INTO assemblies(code,type,name,labour_cny) VALUES('KIT-G6C34-0001','KIT','Local kit',12)")
+        self.con.execute("""INSERT INTO parts(key,part_number,g_number)
+                            VALUES('G20C26-0001-SS1','B-720-8MGT-15-G','G20C26-0001-SS1')""")
+        self.con.execute("""INSERT INTO parts(key,part_number,g_number) VALUES
+                            ('B-720-8MGT-15-G','B-720-8MGT-15-G','G-BELT')""")
+        path = Path(self.temp.name) / "drawing-local.xlsx"
+        wb.save(path)
+        preview = ab.preview_cost_workbook(path, self.con)
+        ab.commit_cost_workbook(preview["preview_id"], self.con)
+        clamp = self.con.execute("SELECT part_number,g_number FROM parts WHERE key='G20C26-0001-SS1'").fetchone()
+        self.assertEqual(tuple(clamp), ("", "G20C26-0001-SS1"))
+        self.assertEqual(self.con.execute("SELECT part_number FROM parts WHERE key='B-720-8MGT-15-G'").fetchone()[0],
+                         "B-720-8MGT-15-G")
+        local = self.con.execute("SELECT local_supply,cost_notes FROM parts WHERE key='G-LOCAL'").fetchone()
+        self.assertEqual(local["local_supply"], 1)
+        self.assertIn("Sourced in Australia", local["cost_notes"])
+        kit = self.con.execute("SELECT local_supply,labour_cny FROM assemblies WHERE code='KIT-G6C34-0001'").fetchone()
+        self.assertEqual(tuple(kit), (1, 12))
+        issues = [row[0] for row in self.con.execute("SELECT issue FROM flags")]
+        self.assertTrue(any("Info: Drawing number B-720-8MGT-15-G" in issue for issue in issues))
 
     def test_cost_workbook_import_is_idempotent(self):
         wb = openpyxl.Workbook()
@@ -297,7 +519,7 @@ class AssemblyBuilderTests(unittest.TestCase):
         self.assertEqual((preview["counts"]["parts"], preview["counts"]["kits"],
                           preview["counts"]["assemblies"]), (1, 1, 1))
         ab.commit_cost_workbook(preview["preview_id"], self.con)
-        part = self.con.execute("SELECT * FROM parts WHERE key='PB-SYN-001'").fetchone()
+        part = self.con.execute("SELECT * FROM parts WHERE key='G-SYN-001'").fetchone()
         self.assertEqual(part["g_number"], "G-SYN-001")
         self.assertEqual((part["exw_cny"], part["tool_cny"], part["moq"], part["po_value_usd_override"],
                           part["landed_checkpoint_usd_override"], part["landed_usd_override"]),
@@ -325,6 +547,9 @@ class AssemblyBuilderTests(unittest.TestCase):
         pixmap = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 8, 8), False)
         pixmap.clear_with(0x336699)
         page.insert_image(pymupdf.Rect(30, 60, 130, 160), stream=pixmap.tobytes("png"))
+        price_page = document.new_page(width=300, height=300)
+        price_page.insert_textbox(pymupdf.Rect(20, 20, 280, 200),
+                                  "PART NUMBER\nG-IMG-001\nSynthetic price list part\nAUD $123.45", fontsize=10)
         path = Path(self.temp.name) / "catalogue-synthetic.pdf"
         document.save(path)
         document.close()
@@ -332,9 +557,33 @@ class AssemblyBuilderTests(unittest.TestCase):
         first = ab.extract_catalogue_images(path, self.con)
         row = self.con.execute("SELECT * FROM images WHERE code='PB-IMG-001'").fetchone()
         self.assertEqual(first["added"], 1)
+        self.assertEqual(first["catalogue_prices"]["updated"], 1)
+        self.assertAlmostEqual(self.con.execute(
+            "SELECT catalogue_rrp_aud FROM parts WHERE key='PB-IMG-001'").fetchone()[0], 123.45)
         self.assertTrue((ab.IMAGES / row["filename"]).is_file())
         second = ab.extract_catalogue_images(path, self.con)
         self.assertEqual(second["unchanged"], 1)
+        self.assertEqual(second["catalogue_prices"]["unchanged"], 1)
+
+    def test_catalogue_rrp_precedes_sheet_price_for_margins_and_tiers(self):
+        self.con.execute("""INSERT INTO parts(key,exw_cny,moq,weight_kg,web_rrp_aud,catalogue_rrp_aud)
+                            VALUES('G-CAT-001',100,1,0,200,300)""")
+        self.con.commit()
+        result = ab.evaluate_cost_product(self.con, "G-CAT-001", "part")
+        self.assertEqual(result["web_rrp_aud"], 300)
+        self.assertEqual(result["sheet_web_rrp_aud"], 200)
+        self.assertTrue(result["catalogue_price_differs"])
+        self.assertAlmostEqual(result["web"]["margin_pct"], (1 - result["landed_aud"] / 300) * 100)
+        self.assertEqual(result["tier1"]["price_aud"], 240)
+        self.assertEqual(result["tier2"]["price_aud"], 270)
+        self.assertAlmostEqual(result["profit_usd"],
+                               result["sheet_web_rrp_usd"] - result["checkpoints"]["Landed"])
+
+        self.con.execute("UPDATE parts SET catalogue_rrp_aud=NULL WHERE key='G-CAT-001'")
+        self.con.commit()
+        fallback = ab.evaluate_cost_product(self.con, "G-CAT-001", "part")
+        self.assertEqual(fallback["web_rrp_aud"], 200)
+        self.assertFalse(fallback["catalogue_price_differs"])
 
     def test_watched_folder_scan_is_idempotent(self):
         try:
@@ -351,6 +600,17 @@ class AssemblyBuilderTests(unittest.TestCase):
         second = ab.scan_watched_folders(self.con)
         self.assertEqual(second["new_images"], 0)
         self.assertEqual(second["skipped"], 1)
+
+    def test_watched_folder_suggestion_prefers_primary_assembly_over_kit(self):
+        self.con.executemany("INSERT INTO assemblies(code,name,type,drawing_ref) VALUES(?,?,?,?)", [
+            ("ASM-PUMP-50CFM", "AP50 50CFM Diaphragm Pump", "ASSEMBLY", "ASM-AP-50CFM"),
+            ("KIT-PUMP-0001", "50CFM AP50 Diaphragm Pump Kit", "KIT", "KIT-PUMP-0001"),
+        ])
+        self.con.commit()
+        self.assertEqual(
+            ab.suggested_watched_assembly(
+                self.con, "AP50_50CFM_Diaphragm_Pump_Production_Pack.xlsx"),
+            "ASM-PUMP-50CFM")
 
     def _workbook(self, qty=2, description="Pump seal"):
         wb = openpyxl.Workbook()
@@ -958,6 +1218,66 @@ class AssemblyBuilderTests(unittest.TestCase):
         self.assertIn("1", first_table)
         self.assertIn("3", second_table)
         self.assertNotIn("1", second_table)
+
+
+    def test_review_group_acceptance_and_title_block_revision_snapshot(self):
+        self.con.execute("INSERT INTO assemblies(code,name,type,revision) VALUES('ASM-EMPTY','Empty','ASSEMBLY','A')")
+        self.con.commit()
+        findings = ab.bom_check(self.con, "ASM-EMPTY")
+        self.assertEqual(findings[0]["check"], "no_bom_lines")
+        empty_bom_group = [row for row in findings if row["check"] == "no_bom_lines"]
+        self.assertEqual(ab.accept_bom_findings(self.con, empty_bom_group, "confirmed"), 1)
+        self.con.commit()
+        self.assertFalse(any(row["check"] == "no_bom_lines" for row in ab.bom_check(self.con, "ASM-EMPTY")))
+        accepted = next(row for row in ab.bom_check(self.con, "ASM-EMPTY", show_accepted=True)
+                        if row["check"] == "no_bom_lines")
+        self.assertTrue(accepted["ignored"])
+        previous = ab.set_bom_revision_from_drawing(self.con, "ASM-EMPTY", "F")
+        self.con.commit()
+        self.assertEqual(previous, "A")
+        self.assertEqual(self.con.execute("SELECT revision FROM assemblies WHERE code='ASM-EMPTY'").fetchone()[0], "F")
+        snapshot = self.con.execute("SELECT revision,summary FROM bom_revisions WHERE assembly_code='ASM-EMPTY'").fetchone()
+        self.assertEqual(snapshot["revision"], "F")
+        self.assertIn("title block", snapshot["summary"])
+
+    def test_master_workbook_round_trip_and_one_value_diff(self):
+        self.con.execute("""INSERT INTO parts(key,part_number,g_number,description,classification,supplier,
+            exw_cny,tool_cny,moq,weight_kg,duty_exempt,web_rrp_aud,catalogue_rrp_aud,
+            markup_cny_override,cost_notes,local_supply)
+          VALUES('G-1','PB-1','G-1','Clamp','Machined','Supplier A',100,20,10,0.5,0,30,42,0,'Master note',1)""")
+        self.con.execute("INSERT INTO parts(key,part_number,description) VALUES('-ABC','-abc','Safe marker test')")
+        self.con.execute("""INSERT INTO assemblies(code,name,type,revision,web_rrp_aud,catalogue_rrp_aud)
+                            VALUES('ASM-1','Pump','ASSEMBLY','A',500,550)""")
+        self.con.execute("""INSERT INTO bom_lines(assembly_code,item,qty,part_key,part_number_raw,description,section,sort)
+          VALUES('ASM-1','1',2,'G-1','PB-1','Clamp','BUILD',0)""")
+        self.con.execute("""INSERT INTO bom_lines(assembly_code,item,qty,part_key,part_number_raw,description,section,sort)
+          VALUES('ASM-1','2',1,'----','----','','BUILD',1)""")
+        self.con.commit()
+        self.assertEqual(ab.safe_cell("-"), "-")
+        self.assertEqual(ab.safe_cell("----  "), "----  ")
+        self.assertEqual(ab._value(["'--marker"], {"part number": 0}, "part number"), "--marker")
+        path = Path(self.temp.name) / "master.xlsx"
+        path.write_bytes(ab.master_workbook_export(self.con))
+        preview = ab.preview_master_workbook(path, self.con)
+        self.assertEqual(preview["changes"], [])
+        ab.commit_master_workbook(preview["preview_id"], self.con)
+        self.assertEqual(self.con.execute("SELECT local_supply FROM parts WHERE key='G-1'").fetchone()[0], 1)
+        self.assertEqual(self.con.execute("SELECT catalogue_rrp_aud FROM parts WHERE key='G-1'").fetchone()[0], 42)
+        self.assertEqual(self.con.execute(
+            "SELECT catalogue_rrp_aud FROM assemblies WHERE code='ASM-1'").fetchone()[0], 550)
+        workbook = openpyxl.load_workbook(path)
+        parts_sheet = workbook["Parts"]
+        headers = {cell.value: cell.column for cell in parts_sheet[1]}
+        row_number = next(row[0].row for row in parts_sheet.iter_rows(min_row=2)
+                          if row[headers["G-Number"] - 1].value == "G-1")
+        parts_sheet.cell(row_number, headers["EXW CNY"]).value = 125
+        workbook.save(path)
+        changed = ab.preview_master_workbook(path, self.con)
+        diffs = [field for row in changed["changes"] for field in row["changes"]]
+        self.assertEqual(len(diffs), 1)
+        self.assertEqual(diffs[0]["field"], "exw_cny")
+        ab.commit_master_workbook(changed["preview_id"], self.con)
+        self.assertEqual(self.con.execute("SELECT exw_cny FROM parts WHERE key='G-1'").fetchone()[0], 125)
 
 
 if __name__ == "__main__":
