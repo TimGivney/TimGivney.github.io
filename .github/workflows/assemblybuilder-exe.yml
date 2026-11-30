@@ -26,11 +26,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install pyinstaller openpyxl
+      - run: pip install pyinstaller openpyxl pymupdf
       - if: runner.os == 'Windows'
-        run: pyinstaller --onefile --name AssemblyBuilder --clean --add-data "tools/partsfinder/logo.png;." tools/assemblybuilder/assemblybuilder.py
+        run: pyinstaller --onefile --name AssemblyBuilder --clean --hidden-import pymupdf --collect-all pymupdf --add-data "tools/partsfinder/logo.png;." tools/assemblybuilder/assemblybuilder.py
       - if: runner.os == 'Linux'
-        run: pyinstaller --onefile --name AssemblyBuilder --clean --add-data "tools/partsfinder/logo.png:." tools/assemblybuilder/assemblybuilder.py
+        run: pyinstaller --onefile --name AssemblyBuilder --clean --hidden-import pymupdf --collect-all pymupdf --add-data "tools/partsfinder/logo.png:." tools/assemblybuilder/assemblybuilder.py
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |

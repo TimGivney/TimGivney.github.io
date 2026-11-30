@@ -1,8 +1,14 @@
 import io
+import json
+import threading
 import tempfile
 import unittest
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 import openpyxl
 
@@ -18,6 +24,28 @@ class AssemblyBuilderTests(unittest.TestCase):
     def tearDown(self):
         self.con.close()
         self.temp.cleanup()
+
+    @contextmanager
+    def http_server(self):
+        server = ab.ThreadingHTTPServer(("127.0.0.1", 0), ab.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_address[1]}"
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def request(self, base, method, path, body=None, headers=None):
+        payload = json.dumps(body).encode() if body is not None else None
+        request = Request(base + path, data=payload, method=method, headers=headers or {})
+        try:
+            with urlopen(request) as response:
+                content = response.read()
+                return response.status, content
+        except HTTPError as error:
+            return error.code, error.read()
 
     def add_assembly(self, code, lines):
         self.con.execute("INSERT INTO assemblies(code,name,type,revision) VALUES(?,?,?,?)",
@@ -58,7 +86,7 @@ class AssemblyBuilderTests(unittest.TestCase):
             consolidated[line["part_key"]] = consolidated.get(line["part_key"], 0) + line["qty"]
         self.assertEqual(consolidated, {"PB304-A-8B": 5, 'HW:M8 BOLT "30 MM"': 9})
 
-    def test_bom_part_updates_normalize_quotes_and_flag_real_conflicts(self):
+    def test_bom_part_updates_preserve_master_description_without_flagging(self):
         self.add_assembly("ASM-1", [])
         key = ab.part_key("HARDWARE", 'M8 bolt “30 mm”')
         self.con.execute("INSERT INTO parts(key,part_number,description) VALUES(?,?,?)",
@@ -68,9 +96,59 @@ class AssemblyBuilderTests(unittest.TestCase):
         self.assertEqual(self.con.execute("SELECT COUNT(*) FROM flags").fetchone()[0], 0)
         ab.upsert_bom_part(self.con, "ASM-1", {
             "part_number_raw": "HARDWARE", "description": "M8 washer", "material": "Steel"}, key)
-        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM flags").fetchone()[0], 1)
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM flags").fetchone()[0], 0)
         self.assertEqual(self.con.execute("SELECT description FROM parts WHERE key=?", (key,)).fetchone()[0],
-                         "M8   bolt ″30 mm″")
+                         'M8 bolt “30 mm”')
+
+    def test_starter_shaped_import_keeps_line_descriptions_and_reimports_identically(self):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Assemblies"
+        ws.append(["Code", "Name", "Type", "Revision", "Drawing Ref", "Notes"])
+        ws.append(["ASM-A", "Synthetic assembly A", "ASSEMBLY", "A", "", ""])
+        ws.append(["ASM-B", "Synthetic assembly B", "ASSEMBLY", "A", "", ""])
+        ws = wb.create_sheet("BOM")
+        ws.append(["Assembly Code", "Item", "Qty", "Part Number", "Description", "Material", "Section", "Notes"])
+        ws.append(["ASM-A", "1", 2, "PB-100", "Pin used in assembly A", "Steel", "BUILD", ""])
+        ws.append(["ASM-B", "1", 3, "PB-100", "Pin used in assembly B", "Steel", "BUILD", ""])
+        ws.append(["ASM-A", "2", 4, "HARDWARE", 'M6 bolt “25 mm”', "Steel", "PACK-IN", ""])
+        ws.append(["ASM-B", "2", 5, "----", 'M6   bolt ″25 mm″', "Steel", "PACK-IN", ""])
+        ws = wb.create_sheet("Parts")
+        ws.append(["Part Number", "G-Number", "Description", "Material", "Classification", "Supplier Type",
+                   "Supplier", "Suggested Code", "Unit Cost", "Currency", "Cost Date", "HS Code", "Weight kg",
+                   "Notes"])
+        ws.append(["PB-100", "G-100", "Master pin description", "Steel", "Purchased", "OEM",
+                   "Synthetic supplier", "PIN-100", 12.5, "AUD", "2026-01-01", "", 0.2, ""])
+        ws.append(["HARDWARE", "", 'M6 bolt “25 mm”', "Steel", "Hardware", "OEM",
+                   "Synthetic supplier", "M6-25", 0.1, "AUD", "2026-01-01", "", 0.01, ""])
+        ws = wb.create_sheet("Flags")
+        ws.append(["Assembly Code", "Item", "Issue"])
+        ws.append(["ASM-A", "9", "Synthetic imported flag"])
+        path = Path(self.temp.name) / "starter-shaped.xlsx"
+        wb.save(path)
+
+        preview = ab.preview_import(path, self.con)
+        self.assertEqual(preview["counts"], {"assemblies": 2, "parts": 2, "prices": 2, "lines": 4, "flags": 1})
+        ab.commit_import(preview["preview_id"], ["ASM-A", "ASM-B"], self.con)
+
+        lines = {row["assembly_code"]: row["description"] for row in self.con.execute(
+            "SELECT assembly_code,description FROM bom_lines WHERE part_key='PB-100'")}
+        self.assertEqual(lines, {"ASM-A": "Pin used in assembly A", "ASM-B": "Pin used in assembly B"})
+        master = self.con.execute("SELECT * FROM parts WHERE key='PB-100'").fetchone()
+        self.assertEqual(master["description"], "Master pin description")
+        self.assertEqual((master["g_number"], master["supplier_type"], master["suggested_code"]),
+                         ("G-100", "OEM", "PIN-100"))
+        hardware_key = ab.part_key("HARDWARE", 'M6 bolt “25 mm”')
+        hardware = self.con.execute("SELECT description,suggested_code FROM parts WHERE key=?",
+                                    (hardware_key,)).fetchone()
+        self.assertEqual(tuple(hardware), ('M6 bolt “25 mm”', "M6-25"))
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM flags").fetchone()[0], 1)
+
+        second = ab.preview_import(path, self.con)
+        self.assertEqual(second["counts"], {"assemblies": 2, "parts": 0, "prices": 0, "lines": 0, "flags": 0},
+                         second["parts"])
+        self.assertTrue(all(not row["added"] and not row["removed"] and not row["changed"]
+                            for row in second["assemblies"]))
 
     def test_hardware_overage_rounds_up(self):
         self.assertEqual(ab.hardware_qty(5, "HW:M8", overage_pct=10), 6)
@@ -169,7 +247,9 @@ class AssemblyBuilderTests(unittest.TestCase):
             "SELECT assembly_code,item,issue,resolved,resolved_note FROM flags WHERE assembly_code='ASM-X'")])
 
     def test_order_pack_includes_bom_and_attached_file(self):
-        self.add_assembly("ASM-Z", [{"key": "PB-1", "part": "PB-1", "item": "1", "qty": 1}])
+        self.add_assembly("ASM-Z", [{"key": "PB-1", "part": "PB-1", "item": "1", "qty": 1},
+                                    {"key": "HW:M8 BOLT", "part": "HARDWARE", "item": "2", "qty": 2,
+                                     "description": "M8 bolt"}])
         folder = ab.FILES / "ASM-Z"
         folder.mkdir(parents=True)
         stored = folder / "drawing.pdf"
@@ -178,11 +258,352 @@ class AssemblyBuilderTests(unittest.TestCase):
                          "VALUES('ASM-Z','Drawing','drawing.pdf',?,'2025-01-01','test')",
                          (str(stored.relative_to(ab.DATA)),))
         self.con.commit()
-        payload = ab.order_pack(self.con, {"ASM-Z": 2}, "REF-1")
+        headers = {"Content-Type": "application/json", "X-PB-App": "1"}
+        with self.http_server() as base:
+            status, payload = self.request(base, "POST", "/api/order/pack",
+                                           {"order": {"ASM-Z": 2}, "ref": "REF-1", "overage": 25,
+                                            "recipient": "China"}, headers)
+        self.assertEqual(status, 200, payload)
         with zipfile.ZipFile(io.BytesIO(payload)) as archive:
             names = set(archive.namelist())
             self.assertIn("REF-1/BOM_REF-1.xlsx", names)
             self.assertIn("REF-1/ASM-Z Rev A/drawing.pdf", names)
+            workbook = openpyxl.load_workbook(io.BytesIO(archive.read("REF-1/BOM_REF-1.xlsx")), data_only=True)
+            sheet = workbook["Combined BOM"]
+            header = [cell.value for cell in sheet[2]]
+            total_qty_col = header.index("Total Qty / 总数量") + 1
+            hardware_row = next(row for row in sheet.iter_rows(min_row=3)
+                                if row[0].value == "HARDWARE")
+            self.assertEqual(hardware_row[total_qty_col - 1].value, 5)
+
+    def test_safe_cell_and_drawing_table_exports(self):
+        for text in ("=1+1", "+cmd", "-cmd", "@cmd", "\tformula", "\rformula"):
+            self.assertEqual(ab.safe_cell(text), "'" + text)
+        self.assertEqual(ab.safe_cell(12.5), 12.5)
+        self.add_assembly("ASM-SAFE", [{"key": "PB-SAFE", "part": "=2+2", "item": "1", "qty": 1,
+                                        "description": "+SUM(1,1)"}])
+        csv_text = ab.drawing_table_export(self.con, "ASM-SAFE", "csv").decode("utf-8-sig")
+        self.assertIn("'=2+2", csv_text)
+        self.assertIn("'+SUM(1,1)", csv_text)
+        workbook = openpyxl.load_workbook(io.BytesIO(ab.order_workbook(
+            self.con, {"ASM-SAFE": 1}, ref="@ref")), data_only=True)
+        values = [cell.value for sheet in workbook.worksheets for row in sheet.iter_rows() for cell in row]
+        self.assertEqual(ab.safe_cell("@ref"), "'@ref")
+        self.assertIn("'=2+2", values)
+        self.assertIn("'+SUM(1,1)", values)
+
+    def test_quote_dates_normalize_and_sort(self):
+        self.assertEqual(ab.parse_date("Sep 2025"), "2025-09-01")
+        self.assertEqual(ab.parse_date("September 2025"), "2025-09-01")
+        self.assertEqual(ab.parse_date("30/09/2025"), "2025-09-30")
+        self.assertEqual(ab.parse_date("2025-10-31T11:45:00"), "2025-10-31")
+        self.con.execute("INSERT INTO parts(key,part_number) VALUES('PB-DATE','PB-DATE')")
+        self.con.execute("""INSERT INTO part_costs(part_key,unit_cost,currency,date,source)
+                            VALUES('PB-DATE',1,'AUD','Sep 2025','old')""")
+        self.con.commit()
+        self.con.close()
+        self.con = ab.db()
+        row = self.con.execute("SELECT date,quote_date_raw FROM part_costs WHERE part_key='PB-DATE'").fetchone()
+        self.assertEqual(tuple(row), ("2025-09-01", "Sep 2025"))
+        ab.insert_part_cost(self.con, "PB-DATE", 2, "AUD", "", None, "October 2025", "manual")
+        self.assertEqual(ab.latest_cost(self.con, "PB-DATE")["unit_cost"], 2)
+        self.assertEqual(ab.latest_cost(self.con, "PB-DATE")["date"], "2025-10-01")
+        self.assertEqual((ab.next_revision("A"), ab.next_revision("Z"), ab.next_revision("9")),
+                         ("B", "AA", "10"))
+
+    def test_missing_fx_is_unpriced_with_reason(self):
+        self.add_assembly("ASM-FX", [{"key": "PB-CNY", "part": "PB-CNY", "item": "1", "qty": 2}])
+        ab.insert_part_cost(self.con, "PB-CNY", 10, "CNY", "Supplier", None, "2025-09-01", "test")
+        self.assertIsNone(ab.cost_aud(self.con, 10, "CNY"))
+        destination = dict(self.con.execute("SELECT * FROM destinations ORDER BY id LIMIT 1").fetchone())
+        result = ab.landed_cost(exploded_lines=[{"part_key": "PB-CNY", "qty": 2,
+                                                  "unit_cost": 10, "currency": "CNY"}],
+                                fx={"AUD": 1}, fx_buffer_pct=3, labour_hours=0, labour_rate=0,
+                                labour_currency="AUD", other_costs=[], destination=destination, units=1)
+        self.assertEqual(result["lines"]["material"], 0)
+        self.assertEqual(result["missing_prices"][0]["missing_reason"], "no FX rate for CNY")
+        finding = next(row for row in ab.bom_check(self.con, "ASM-FX") if row["check"] == "missing_price")
+        self.assertIn("No FX rate for CNY", finding["message"])
+
+    def test_order_cost_uses_sum_of_order_quantities_not_query_units(self):
+        self.add_assembly("ASM-A", [])
+        self.add_assembly("ASM-B", [])
+        destination = self.con.execute("SELECT id FROM destinations ORDER BY id LIMIT 1").fetchone()[0]
+        self.con.execute("UPDATE destinations SET freight_per_unit=10,freight_per_shipment=100 WHERE id=?",
+                         (destination,))
+        self.con.commit()
+        with self.http_server() as base:
+            query = urlencode({"order": json.dumps({"ASM-A": 2, "ASM-B": 3}),
+                               "units": 999, "destination": destination})
+            status, content = self.request(base, "GET", "/api/costing/order?" + query)
+        response = json.loads(content)
+        self.assertEqual(status, 200)
+        self.assertEqual(response["result"]["units"], 5)
+        self.assertEqual(response["result"]["lines"]["freight"], 30)
+        self.assertAlmostEqual(response["result"]["order_total"],
+                               response["result"]["lines"]["landed"] * 5, places=6)
+
+    def test_bom_check_findings_and_acceptance(self):
+        for code in ("ASM-A", "ASM-B", "ASM-C"):
+            self.con.execute("INSERT INTO assemblies(code,name,type,revision) VALUES(?,?,?,?)",
+                             (code, code, "ASSEMBLY", "A"))
+        parts = [
+            ("PB-1", "PB-1", "", "M16 x 25", "", ""),
+            ("PB-2", "PB-2", "", "Washer", "", ""),
+            ("PB-3", "PB-3", "G-3", "Spacer", "Code 3", "Supplier"),
+            ("HW:M8 BOLT", "HARDWARE", "", "M8 bolt", "", ""),
+        ]
+        self.con.executemany("INSERT INTO parts(key,part_number,g_number,description,suggested_code,supplier) "
+                             "VALUES(?,?,?,?,?,?)", parts)
+        line_rows = [
+            ("ASM-A", "1", 0, "PB-1", "M16 x 20", 0),
+            ("ASM-A", "1", 1, "PB-2", "Washer", 1),
+            ("ASM-A", "3", 1, "PB-3", "Spacer", 2),
+            ("ASM-A", "4", 1, "HW:M8 BOLT", "M8 bolt", 3),
+            ("ASM-A", "5.1", 1, "PB-3", "Spacer", 4),
+            ("ASM-A", "5.3", 1, "PB-3", "Spacer", 5),
+            ("ASM-A", "6", 1, "ASM-B", "Subassembly", 6),
+            ("ASM-B", "1", 1, "PB-1", "M16 x 25", 0),
+            ("ASM-B", "2", 1, "ASM-A", "Subassembly", 1),
+        ]
+        self.con.executemany("INSERT INTO bom_lines(assembly_code,item,qty,part_key,description,sort) "
+                             "VALUES(?,?,?,?,?,?)", line_rows)
+        self.con.execute("INSERT INTO flags(assembly_code,item,issue,resolved) VALUES('ASM-A','3','Check this',0)")
+        self.con.execute("INSERT INTO files(assembly_code,kind,revision) VALUES('ASM-A','Drawing','B')")
+        self.con.execute("INSERT INTO files(assembly_code,kind,revision) VALUES('ASM-A','Production pack','C')")
+        self.con.commit()
+        findings = ab.bom_check(self.con)
+        checks = {row["check"] for row in findings}
+        self.assertTrue({"invalid_quantity", "duplicate_item", "subassembly_cycle",
+                         "drawing_revision_mismatch", "pack_revision_mismatch",
+                         "unresolved_flag", "shared_description_differs",
+                         "description_numbers_differ", "item_number_gap",
+                         "missing_register_number", "missing_drawing", "hardware_without_code",
+                         "missing_price", "missing_supplier", "missing_production_pack"} <= checks)
+        invalid = next(row for row in findings if row["check"] == "invalid_quantity")
+        self.con.execute('INSERT INTO check_ignores(code,item,"check",message,note,ts) VALUES(?,?,?,?,?,?)',
+                         (invalid["code"], invalid["item"], invalid["check"], invalid["message"], "known", "now"))
+        self.con.commit()
+        self.assertNotIn(invalid, ab.bom_check(self.con))
+        accepted = next(row for row in ab.bom_check(self.con, show_accepted=True)
+                        if row["check"] == "invalid_quantity")
+        self.assertTrue(accepted["ignored"])
+
+    def test_issue_tracking_and_resend_needed(self):
+        self.add_assembly("ASM-CHILD", [{"key": "PB-1", "part": "PB-1", "item": "1", "qty": 1}])
+        self.add_assembly("ASM-PARENT", [{"key": "ASM-CHILD", "part": "ASM-CHILD", "item": "1", "qty": 2}])
+        for code in ("ASM-CHILD", "ASM-PARENT"):
+            self.con.execute("INSERT INTO files(assembly_code,kind,revision) VALUES(?,?,?)",
+                             (code, "Drawing", "A"))
+        self.con.commit()
+        headers = {"Content-Type": "application/json", "X-PB-App": "1"}
+        with self.http_server() as base:
+            status, _ = self.request(base, "POST", "/api/order/export",
+                                     {"order": {"ASM-PARENT": 1}, "ref": "ORDER-1",
+                                      "recipient": "China"}, headers)
+            self.assertEqual(status, 200, _)
+            status, _ = self.request(base, "POST", "/api/order/pack",
+                                     {"order": {"ASM-PARENT": 1}, "ref": "ORDER-1",
+                                      "recipient": "China"}, headers)
+            self.assertEqual(status, 200, _)
+        issued = {row["assembly_code"]: row for row in self.con.execute(
+            "SELECT * FROM issues WHERE ref='ORDER-1'")}
+        self.assertEqual(set(issued), {"ASM-CHILD", "ASM-PARENT"})
+        self.assertEqual(issued["ASM-PARENT"]["recipient"], "China")
+        parent_row = next(row for row in ab.dashboard_rows(self.con) if row["code"] == "ASM-PARENT")
+        self.assertFalse(parent_row["resend_needed"])
+        self.con.execute("UPDATE bom_lines SET qty=3 WHERE assembly_code='ASM-PARENT'")
+        self.con.commit()
+        parent_row = next(row for row in ab.dashboard_rows(self.con) if row["code"] == "ASM-PARENT")
+        self.assertTrue(parent_row["resend_needed"])
+
+    def test_fusion_comparison_is_read_only(self):
+        self.add_assembly("ASM-FUSION", [{"key": "PB-1", "part": "PB-1", "item": "1", "qty": 2,
+                                          "description": "Master description"}])
+        self.con.execute("INSERT INTO parts(key,part_number,description,material) "
+                         "VALUES('PB-1','PB-1','Master description','Steel')")
+        self.con.commit()
+        before = (ab.assembly_snapshot(self.con, "ASM-FUSION"),
+                  self.con.execute("SELECT COUNT(*) FROM parts").fetchone()[0],
+                  self.con.execute("SELECT COUNT(*) FROM edits").fetchone()[0],
+                  self.con.execute("SELECT COUNT(*) FROM part_costs").fetchone()[0])
+        csv_data = b"Item,Qty,Part Number,Description,Material\n1,3,PB-1,Changed description,Steel\n2,1,PB-2,Extra part,Aluminium\n"
+        differences = ab.fusion_compare(self.con, "ASM-FUSION", "fusion.csv", csv_data)
+        kinds = {row["type"] for row in differences}
+        self.assertTrue({"quantity", "description", "added"} <= kinds)
+        after = (ab.assembly_snapshot(self.con, "ASM-FUSION"),
+                 self.con.execute("SELECT COUNT(*) FROM parts").fetchone()[0],
+                 self.con.execute("SELECT COUNT(*) FROM edits").fetchone()[0],
+                 self.con.execute("SELECT COUNT(*) FROM part_costs").fetchone()[0])
+        self.assertEqual(before, after)
+
+    def test_post_without_app_header_is_rejected(self):
+        with self.http_server() as base:
+            status, content = self.request(base, "POST", "/api/bom/line", {"assembly_code": "ASM-X"},
+                                           {"Content-Type": "application/json"})
+        self.assertEqual(status, 403)
+        self.assertIn("X-PB-App", json.loads(content)["error"])
+
+    def test_undo_create_refuses_to_delete_a_reused_price_id(self):
+        self.con.execute("INSERT INTO parts(key,part_number) VALUES('PB-PRICE','PB-PRICE')")
+        self.con.commit()
+        headers = {"Content-Type": "application/json", "X-PB-App": "1"}
+        with self.http_server() as base:
+            status, content = self.request(base, "POST", "/api/part-cost",
+                                           {"part_key": "PB-PRICE", "unit_cost": 10, "currency": "AUD"}, headers)
+            self.assertEqual(status, 200, content)
+            first_id = json.loads(content)["id"]
+            create_edit = self.con.execute("SELECT id FROM edits WHERE tbl='part_costs' AND field='created' "
+                                           "ORDER BY id DESC LIMIT 1").fetchone()[0]
+            self.request(base, "POST", f"/api/part-cost/{first_id}/delete", {}, headers)
+            status, content = self.request(base, "POST", "/api/part-cost",
+                                           {"part_key": "PB-PRICE", "unit_cost": 20, "currency": "AUD"}, headers)
+            self.assertEqual(status, 200, content)
+            self.assertEqual(json.loads(content)["id"], first_id)
+            status, content = self.request(base, "POST", f"/api/edits/{create_edit}/undo", {}, headers)
+        self.assertEqual(status, 409)
+        self.assertIn("row changed since; undo not possible", json.loads(content)["error"])
+        self.assertEqual(self.con.execute("SELECT unit_cost FROM part_costs WHERE id=?", (first_id,)).fetchone()[0], 20)
+
+    def test_undo_update_refuses_when_snapshot_row_has_changed(self):
+        self.con.execute("INSERT INTO parts(key,part_number) VALUES('PB-EDIT','PB-EDIT')")
+        self.con.commit()
+        self.add_assembly("ASM-EDIT", [{"key": "PB-EDIT", "part": "PB-EDIT", "item": "1", "qty": 1}])
+        headers = {"Content-Type": "application/json", "X-PB-App": "1"}
+        with self.http_server() as base:
+            status, content = self.request(base, "POST", "/api/part-cost",
+                                           {"part_key": "PB-EDIT", "unit_cost": 10, "currency": "AUD"}, headers)
+            self.assertEqual(status, 200, content)
+            price_id = json.loads(content)["id"]
+            status, content = self.request(base, "POST", "/api/other-cost",
+                                           {"assembly_code": "ASM-EDIT", "name": "Pack", "amount": 1}, headers)
+            self.assertEqual(status, 200, content)
+            other_id = json.loads(content)["id"]
+            line_id = self.con.execute("SELECT id FROM bom_lines WHERE assembly_code='ASM-EDIT'").fetchone()[0]
+            cases = [
+                ("part_costs", price_id, "unit_cost", 12, "UPDATE part_costs SET unit_cost=30 WHERE id=?"),
+                ("assembly_other_costs", other_id, "amount", 2,
+                 "UPDATE assembly_other_costs SET amount=30 WHERE id=?"),
+                ("bom_lines", line_id, "qty", 2, "UPDATE bom_lines SET qty=30 WHERE id=?"),
+            ]
+            for table, row_id, field, value, mutation in cases:
+                status, content = self.request(base, "POST", "/api/field",
+                                               {"table": table, "id": row_id, "field": field, "value": value},
+                                               headers)
+                self.assertEqual(status, 200, content)
+                edit_id = self.con.execute("SELECT id FROM edits WHERE tbl=? AND field=? "
+                                           "ORDER BY id DESC LIMIT 1", (table, field)).fetchone()[0]
+                self.con.execute(mutation, (row_id,))
+                self.con.commit()
+                status, content = self.request(base, "POST", f"/api/edits/{edit_id}/undo", {}, headers)
+                self.assertEqual(status, 409)
+                self.assertIn("row changed since; undo not possible", json.loads(content)["error"])
+
+    def test_cycle_editor_and_order_return_clear_errors(self):
+        self.add_assembly("CYCLE-A", [{"key": "CYCLE-B", "part": "CYCLE-B", "item": "1", "qty": 1}])
+        self.add_assembly("CYCLE-B", [{"key": "CYCLE-A", "part": "CYCLE-A", "item": "1", "qty": 1}])
+        with self.http_server() as base:
+            status, content = self.request(base, "GET", "/api/assembly/CYCLE-A")
+            detail = json.loads(content)
+            self.assertEqual(status, 200)
+            self.assertIn("cycle detected", detail["cycle_error"].lower())
+            self.assertEqual(len(detail["bom"]), 1)
+            status, content = self.request(base, "POST", "/api/order/combined", {"order": {"CYCLE-A": 1}},
+                                           {"Content-Type": "application/json", "X-PB-App": "1"})
+        self.assertEqual(status, 400)
+        self.assertIn("cycle detected", json.loads(content)["error"].lower())
+
+    def test_pdf_update_rewrites_parts_history_and_title_revision(self):
+        try:
+            import pymupdf
+        except ImportError:
+            self.skipTest("PyMuPDF unavailable")
+
+        document = pymupdf.open()
+        page = document.new_page(width=600, height=600)
+
+        def draw_grid(xs, ys, rows):
+            for x in xs:
+                page.draw_line((x, ys[0]), (x, ys[-1]), color=(0, 0, 0), width=0.6)
+            for y in ys:
+                page.draw_line((xs[0], y), (xs[-1], y), color=(0, 0, 0), width=0.6)
+            for row_index, row in enumerate(rows):
+                for column, value in enumerate(row):
+                    page.insert_textbox(pymupdf.Rect(xs[column] + 2, ys[row_index] + 2,
+                                                      xs[column + 1] - 2, ys[row_index + 1] - 2),
+                                        value, fontsize=7, fontname="helv")
+
+        draw_grid([40, 90, 140, 230, 420], [70, 90, 110, 130],
+                  [["Item", "Qty", "Part Number", "Description"],
+                   ["1", "2", "PB-1", "Old description"]])
+        draw_grid([40, 80, 110, 150, 320, 380, 440], [180, 200, 220],
+                  [["Zone", "Sht", "Rev", "Description", "Date", "Approved"],
+                   ["ALL", "1", "A", "Initial release", "01/01/2025", "AB"]])
+        page.insert_text((300, 520), "REVISION", fontsize=8)
+        page.insert_text((400, 520), "A", fontsize=8)
+        pdf_data = document.tobytes()
+        document.close()
+        probe = pymupdf.open(stream=pdf_data, filetype="pdf")
+        try:
+            detected_parts, detected_history = ab._find_drawing_tables(probe)
+        finally:
+            probe.close()
+        self.assertEqual(len(detected_parts), 1, detected_parts)
+        self.assertEqual(len(detected_history), 1, detected_history)
+
+        self.add_assembly("ASM-PDF", [{"key": "PB-1", "part": "PB-1", "item": "1", "qty": 5,
+                                       "description": "Updated description"}])
+        folder = ab.FILES / "ASM-PDF"
+        folder.mkdir(parents=True)
+        source = folder / "source.pdf"
+        source.write_bytes(pdf_data)
+        cursor = self.con.execute("INSERT INTO files(assembly_code,kind,filename,stored_path,revision) "
+                                  "VALUES('ASM-PDF','Drawing','sample REV A.pdf',?,'A')",
+                                  (str(source.relative_to(ab.DATA)),))
+        self.con.commit()
+        headers = {"Content-Type": "application/json", "X-PB-App": "1"}
+        with self.http_server() as base:
+            status, content = self.request(base, "POST", "/api/drawings/preview",
+                                           {"code": "ASM-PDF", "file_id": cursor.lastrowid, "revision": "B",
+                                            "history_description": "Qty 2→5; description changed"}, headers)
+            self.assertEqual(status, 200, content)
+            preview = json.loads(content)
+            self.assertTrue(preview["after_png"])
+            draft_metadata = ab.DWG_PREVIEWS[preview["token"]]["metadata"]
+            self.assertTrue(draft_metadata[0]["revhist"])
+            self.assertEqual(draft_metadata[0]["revhist"]["rows"][1][3], "Initial release")
+            self.assertEqual(draft_metadata[0]["revhist"]["rows"][2][3], "Qty 2->5; descript...")
+            self.assertTrue(any("Qty 2->5" in value for row in draft_metadata[0]["revhist"]["rows"]
+                                for value in row))
+            status, content = self.request(base, "POST", "/api/drawings/confirm",
+                                           {"token": preview["token"]}, headers)
+        self.assertEqual(status, 200, content)
+        saved = self.con.execute("SELECT * FROM files WHERE assembly_code='ASM-PDF' AND revision='B'").fetchone()
+        self.assertIsNotNone(saved)
+        self.assertTrue(source.is_file())
+        table_metadata = self.con.execute("SELECT * FROM dwg_tables WHERE file_id=?",
+                                          (saved["id"],)).fetchone()
+        self.assertIsNotNone(table_metadata)
+        self.assertEqual(table_metadata["header_rows"], 1)
+        self.assertEqual(json.loads(table_metadata["columns_json"])["fields"],
+                         ["item", "qty", "part_number", "description"])
+        self.assertIn("Qty 2->5; descript...", table_metadata["revhist_json"])
+        updated = pymupdf.open(ab.DATA / saved["stored_path"])
+        try:
+            page = updated[0]
+            parts_text = page.get_text(clip=pymupdf.Rect(40, 70, 420, 130))
+            history_text = page.get_text(clip=pymupdf.Rect(40, 180, 440, 220))
+            title_text = page.get_text(clip=pymupdf.Rect(300, 500, 450, 540))
+            all_text = page.get_text()
+        finally:
+            updated.close()
+        self.assertIn("5", parts_text)
+        self.assertNotIn("2", parts_text)
+        self.assertNotIn("Old description", parts_text)
+        self.assertIn("Updated description", parts_text)
+        self.assertIn("Qty 2->5", history_text or all_text, draft_metadata)
+        self.assertIn("B", history_text or all_text)
+        self.assertIn("B", title_text)
 
 
 if __name__ == "__main__":
