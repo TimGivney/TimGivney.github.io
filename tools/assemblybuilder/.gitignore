@@ -1,0 +1,6 @@
+AssemblyBuilder/
+AssemblyBuilder_data/
+build/
+dist/
+*.spec
+__pycache__/
