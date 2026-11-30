@@ -1,0 +1,50 @@
+name: Build Assembly Builder
+
+on:
+  push:
+    paths:
+      - "tools/assemblybuilder/**"
+      - ".github/workflows/assemblybuilder-exe.yml"
+  pull_request:
+    paths:
+      - "tools/assemblybuilder/**"
+      - ".github/workflows/assemblybuilder-exe.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: AssemblyBuilder-windows
+          - os: ubuntu-22.04
+            artifact: AssemblyBuilder-linux
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pyinstaller openpyxl pymupdf
+      - if: runner.os == 'Windows'
+        run: pyinstaller --onefile --name AssemblyBuilder --clean --hidden-import pymupdf --collect-all pymupdf --add-data "tools/partsfinder/logo.png;." tools/assemblybuilder/assemblybuilder.py
+      - if: runner.os == 'Linux'
+        run: pyinstaller --onefile --name AssemblyBuilder --clean --hidden-import pymupdf --collect-all pymupdf --add-data "tools/partsfinder/logo.png:." tools/assemblybuilder/assemblybuilder.py
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Copy-Item tools/assemblybuilder/README.md dist/README.md
+          Compress-Archive -Path dist/AssemblyBuilder.exe, dist/README.md -DestinationPath AssemblyBuilder-windows.zip
+      - if: runner.os == 'Linux'
+        run: |
+          mkdir -p package
+          cp dist/AssemblyBuilder package/AssemblyBuilder
+          chmod +x package/AssemblyBuilder
+          cp tools/assemblybuilder/README.md package/README.md
+          tar -czf AssemblyBuilder-linux.tar.gz -C package AssemblyBuilder README.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ runner.os == 'Windows' && 'AssemblyBuilder-windows.zip' || 'AssemblyBuilder-linux.tar.gz' }}
+          retention-days: 90
