@@ -850,8 +850,10 @@ def workbook_export(con: sqlite3.Connection, order: dict[str, float] | None = No
         ws.append(list(row))
     ws = wb.create_sheet("BOM")
     ws.append(["Assembly Code", "Item", "Qty", "Part Number", "Description", "Material", "Section", "Notes"])
-    for row in con.execute("""SELECT b.assembly_code,b.item,b.qty,b.part_number_raw,b.description,b.material,
-                              b.section,b.notes FROM bom_lines b ORDER BY b.assembly_code,b.sort,b.id"""):
+    for row in con.execute("""SELECT b.assembly_code,b.item,b.qty,
+                              COALESCE(NULLIF(p.part_number,''),NULLIF(b.part_number_raw,''),b.part_key),
+                              b.description,b.material,b.section,b.notes FROM bom_lines b
+                              LEFT JOIN parts p ON p.key=b.part_key ORDER BY b.assembly_code,b.sort,b.id"""):
         ws.append(list(row))
     ws = wb.create_sheet("Parts")
     ws.append(["Part Number", "G-Number", "Description", "Material", "Classification", "Supplier Type",
@@ -2560,7 +2562,11 @@ class Handler(BaseHTTPRequestHandler):
                         record_edit(con, table, new_key, field, old, value)
                         con.execute(f"UPDATE parts SET key=?,{field}=?,updated=? WHERE key=?",
                                     (new_key, value, now(), row["key"]))
-                        con.execute("UPDATE bom_lines SET part_key=? WHERE part_key=?", (new_key, row["key"]))
+                        if field == "part_number":
+                            con.execute("UPDATE bom_lines SET part_key=?,part_number_raw=? WHERE part_key=?",
+                                        (new_key, part_number, row["key"]))
+                        else:
+                            con.execute("UPDATE bom_lines SET part_key=? WHERE part_key=?", (new_key, row["key"]))
                         con.execute("UPDATE part_costs SET part_key=? WHERE part_key=?", (new_key, row["key"]))
                         con.commit()
                         return _api_json(self, {"ok": True, "key": new_key, "key_changed": True})
