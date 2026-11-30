@@ -59,6 +59,28 @@ class AssemblyBuilderTests(unittest.TestCase):
                 results = [future.result(timeout=20) for future in futures]
         self.assertEqual([status for status, _ in results], [200] * 21)
 
+    def test_copy_data_folder_rejects_existing_database_without_changes(self):
+        target = Path(self.temp.name) / "already-has-data"
+        target.mkdir()
+        database = target / "assemblies.db"
+        database.write_bytes(b"existing database bytes")
+        message = "That folder already has Assembly Builder data; choose an empty folder, or switch without copying."
+
+        with self.assertRaisesRegex(ValueError, message):
+            ab.copy_data_folder(target)
+        self.assertEqual(database.read_bytes(), b"existing database bytes")
+        self.assertEqual(list(target.iterdir()), [database])
+
+        with self.http_server() as base:
+            status, response = self.request(
+                base, "POST", "/api/app-settings",
+                {"data_dir": str(target), "copy_current": True},
+                {"Content-Type": "application/json", "X-PB-App": "1"})
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(response)["error"], message)
+        self.assertEqual(database.read_bytes(), b"existing database bytes")
+        self.assertEqual(list(target.iterdir()), [database])
+
     def add_assembly(self, code, lines):
         self.con.execute("INSERT INTO assemblies(code,name,type,revision) VALUES(?,?,?,?)",
                          (code, code, "ASSEMBLY", "A"))

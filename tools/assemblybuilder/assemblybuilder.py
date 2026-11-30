@@ -3947,6 +3947,8 @@ def copy_data_folder(destination: str | Path) -> None:
     source = DATA.resolve()
     if target == source or source in target.parents:
         raise ValueError("Choose a different data folder outside the current data folder.")
+    if (target / "assemblies.db").exists():
+        raise ValueError("That folder already has Assembly Builder data; choose an empty folder, or switch without copying.")
     target.mkdir(parents=True, exist_ok=True)
     if DB_PATH.is_file():
         source_db = db()
@@ -4274,7 +4276,7 @@ async function previewImagesUpload(){const file=$('#image-import-file').files[0]
 async function commitImageUpload(){const result=await api('images/commit',json('POST',{preview_id:window.imagePreviewId}));window.dataActionResult=result;dataView()}
 async function saveWatchedFolders(){const result=await api('app-settings',json('POST',{images_folder:$('#images-folder').value,drawings_folder:$('#drawings-folder').value}));window.dataActionResult=result;dataView()}
 async function refreshWatchedFolders(){window.dataActionResult=await api('folders/refresh',json('POST',{}));dataView()}
-async function saveDataDirectory(){const path=$('#new-data-dir').value.trim();if(!path)throw Error('Enter a data folder path');window.dataActionResult=await api('app-settings',json('POST',{data_dir:path,copy_current:$('#copy-data-dir').checked}));dataView()}
+async function saveDataDirectory(){try{const path=$('#new-data-dir').value.trim();if(!path)throw Error('Enter a data folder path');window.dataActionResult=await api('app-settings',json('POST',{data_dir:path,copy_current:$('#copy-data-dir').checked}));dataView()}catch(e){error(e)}}
 async function mapFolderFile(el){const assembly=el.parentElement.querySelector('select').value;if(!assembly)throw Error('Choose an assembly');await api('folder-map',json('POST',{path:el.dataset.path,assembly_code:assembly}));await refreshWatchedFolders()}
 document.addEventListener('click',event=>{const el=event.target.closest('[data-action="map-folder-file"]');if(el)mapFolderFile(el).catch(error)});
 async function checkFusion(){const file=$('#fusion-file').files[0];if(!file)throw Error('Choose a Fusion export first');const form=new FormData();form.append('file',file);form.append('assembly_code',$('#fusion-assembly').value);const r=await fetch('/api/fusion/compare',{method:'POST',headers:{'X-PB-App':'1'},body:form}),d=await r.json();if(!r.ok)throw Error(d.error);$('#fusion-result').innerHTML=`<h4>Fusion is out of date here</h4>${d.differences.length?`<pre>${esc(JSON.stringify(d.differences,null,2))}</pre>`:'<p class="muted">No differences found.</p>'}`}
