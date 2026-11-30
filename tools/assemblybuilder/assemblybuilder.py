@@ -1119,7 +1119,7 @@ def parse_cost_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
                     for row in range(1, comments_sheet.max_row + 1)
                     if comments_sheet.cell(row, 31).comment}
         formula_sheet, values_sheet = formula_wb["Master"], values_wb["Master"]
-        header_row, headers = _cost_sheet_header(formula_sheet, ("part number", "drawing number"), 20)
+        header_row, headers = _cost_sheet_header(formula_sheet, ("part number",), 20)
         if header_row is None:
             raise ValueError("Master sheet has no Part Number / Drawing Number header.")
 
@@ -1148,6 +1148,8 @@ def parse_cost_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
         freight_usd_col = _cost_header_index(headers, ("freight", "usd"))
         web_col = col("rrp web", "aud")
         cost_notes_col = _cost_header_index(headers, ("comments",))
+        local_supply_columns_present = any(index in headers.values() for index in (12, 14, 21))
+        local_supply_input_present = local_supply_columns_present or bool(comments)
 
         def value(row, index):
             return row[index] if index is not None and index < len(row) else None
@@ -1240,6 +1242,36 @@ def parse_cost_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
                 "cost_notes": "\n".join(value for value in (cost_note, comment) if value),
                 "local_supply": int(local_supply),
             }
+            record["_provided_fields"] = {
+                field for field, index in {
+                    "part_number": drawing_col if drawing_col is not None else part_col,
+                    "g_number": part_col,
+                    "description": desc_col,
+                    "classification": classification_col,
+                    "hs_code": hs_col,
+                    "weight_kg": weight_col,
+                    "exw_cny": exw_col,
+                    "tool_cny": tool_col,
+                    "tool_usd_override": tool_usd_col,
+                    "tool_unit_usd_override": tool_unit_col,
+                    "markup_cny_override": markup_cny_col,
+                    "exw_usd_override": exw_usd_col,
+                    "freight_usd_override": freight_usd_col,
+                    "moq": moq_col,
+                    "labour_hours": labour_col,
+                    "packaging_usd": packaging_col,
+                    "po_value_usd_override": po_col,
+                    "landed_checkpoint_usd_override": landed_col,
+                    "landed_usd_override": total_landed_col,
+                    "duty_exempt": total_landed_col,
+                    "web_rrp_aud": web_col,
+                    "cost_notes": cost_notes_col,
+                }.items() if index is not None
+            }
+            if local_supply_input_present or cost_notes_col is not None or comment:
+                record["_provided_fields"].add("local_supply")
+            if cost_notes_col is None and not comment:
+                record["_provided_fields"].discard("cost_notes")
             if part_number == "G20C26-0001-SS1" and drawing_number == "B-720-8MGT-15-G":
                 import_info_flags.append({"assembly_code": "", "item": part_number,
                     "issue": "Info: Drawing number B-720-8MGT-15-G belongs to the belt part; it was removed from G20C26-0001-SS1."})
@@ -1260,6 +1292,14 @@ def parse_cost_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
             if part_number.startswith("ASM-"):
                 if description:
                     assembly_description_sources.setdefault(part_number, set()).add(description)
+                assembly_provided_fields = record["_provided_fields"] & {
+                    "hs_code", "weight_kg", "exw_cny", "labour_hours", "po_value_usd_override",
+                    "landed_checkpoint_usd_override", "duty_exempt", "web_rrp_aud", "local_supply"
+                }
+                if desc_col is not None:
+                    assembly_provided_fields.add("name")
+                if drawing_col is not None:
+                    assembly_provided_fields.add("drawing_ref")
                 assemblies_by_code[part_number] = {
                     "code": part_number, "name": description or part_number,
                     "drawing_ref": drawing_number, "hs_code": record["hs_code"],
@@ -1269,6 +1309,7 @@ def parse_cost_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
                     "landed_checkpoint_usd_override": record["landed_checkpoint_usd_override"],
                     "duty_exempt": int(bool(record["duty_exempt"]) and "VLOOKUP" not in formula_text),
                     "web_rrp_aud": record["web_rrp_aud"], "local_supply": 0,
+                    "_provided_fields": assembly_provided_fields,
                 }
                 continue
             key = _cost_part_key(part_number, drawing_number, description, existing_by_g, existing_by_pb)
@@ -1324,11 +1365,23 @@ def parse_cost_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
                         active_kit = code
                         landed_usd = number(value(row, landed_usd_idx))
                         landed_aud = number(value(row, landed_aud_idx))
+                        provided_fields = set()
+                        if name_idx is not None:
+                            provided_fields.add("name")
+                        if labor_idx is not None:
+                            provided_fields.add("labour_cny")
+                        if landed_usd_idx is not None or landed_aud_idx is not None:
+                            provided_fields.add("reference_landed_usd")
+                        if web_idx is not None:
+                            provided_fields.add("web_rrp_aud")
+                        if local_supply_input_present or cost_notes_col is not None:
+                            provided_fields.add("local_supply")
                         parsed["kits"].append({"code": code, "name": clean(value(row, name_idx)) or code,
                                                "labour_cny": number(value(row, labor_idx)),
                                                "reference_landed_usd": landed_usd if landed_usd is not None else
                                                landed_aud * COST_FX_DEFAULTS["AUD"] if landed_aud is not None else None,
-                                               "web_rrp_aud": number(value(row, web_idx))})
+                                               "web_rrp_aud": number(value(row, web_idx)),
+                                               "_provided_fields": provided_fields})
                         if landed_usd == 0 and number(value(row, web_idx)):
                             sheet_error_flags.append({"assembly_code": code, "item": code,
                                 "issue": "Sheet error: Kits_Sell K is 0 while web RRP is set; check blank Master V. App calculates from the kit BOM."})
@@ -1369,13 +1422,21 @@ def parse_cost_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
                         "reference_landed_usd": number(value(row, landed_idx)),
                         "web_rrp_aud": number(value(row, web_idx)),
                     })
+                    assembly.setdefault("_provided_fields", set())
+                    for field, index in (("name", name_idx), ("drawing_ref", draw_idx), ("hs_code", hs_idx),
+                                         ("weight_kg", weight_idx), ("reference_landed_usd", landed_idx),
+                                         ("web_rrp_aud", web_idx)):
+                        if index is not None:
+                            assembly["_provided_fields"].add(field)
         known_kits = {kit["code"] for kit in parsed["kits"]}
         for code in sorted(local_supply_kits - known_kits):
             existing = con.execute("SELECT name FROM assemblies WHERE code=?", (code,)).fetchone()
             parsed["kits"].append({"code": code, "name": existing["name"] if existing else code,
-                                   "local_supply": 1, "local_supply_only": True})
+                                   "local_supply": 1, "local_supply_only": True,
+                                   "_provided_fields": {"local_supply"}})
         for kit in parsed["kits"]:
-            kit["local_supply"] = int(kit["code"] in local_supply_kits)
+            if "local_supply" in kit.get("_provided_fields", set()):
+                kit["local_supply"] = int(kit["code"] in local_supply_kits)
         description_flags = list(import_info_flags)
         for part in parsed["parts"]:
             existing = existing_part_by_key.get(part["key"])
@@ -1445,11 +1506,13 @@ def parse_cost_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
 
 
 def _cost_change(existing: dict | None, incoming: dict, fields: tuple[str, ...]) -> list[str]:
+    provided_fields = incoming.get("_provided_fields")
     if not existing:
-        return [field for field in fields if field in incoming]
+        return [field for field in fields if field in incoming and
+                (provided_fields is None or field in provided_fields)]
     changed = []
     for field in fields:
-        if field not in incoming:
+        if field not in incoming or provided_fields is not None and field not in provided_fields:
             continue
         old, new = existing.get(field), incoming.get(field)
         if isinstance(old, (float, int)) or isinstance(new, (float, int)):
@@ -1524,23 +1587,29 @@ def commit_cost_workbook(preview_id: str, con: sqlite3.Connection) -> dict:
                 continue
             cols = ("key",) + part_fields + ("updated",)
             values = [part["key"], *(part[field] for field in part_fields), now()]
-            updates = ",".join(f"{field}=excluded.{field}" for field in part_fields
-                               if field not in ("part_number", "g_number", "description", "classification", "hs_code"))
+            provided_fields = part.get("_provided_fields", set(part_fields))
+            identity_updates = {
+                "part_number": """part_number=CASE WHEN upper(excluded.g_number)='G20C26-0001-SS1' THEN ''
+                    ELSE COALESCE(NULLIF(excluded.part_number,''),parts.part_number) END""",
+                "g_number": "g_number=COALESCE(NULLIF(excluded.g_number,''),parts.g_number)",
+                "description": "description=COALESCE(NULLIF(excluded.description,''),parts.description)",
+                "classification": "classification=COALESCE(NULLIF(excluded.classification,''),parts.classification)",
+                "hs_code": "hs_code=COALESCE(NULLIF(excluded.hs_code,''),parts.hs_code)",
+            }
+            updates = [identity_updates[field] for field in identity_updates if field in provided_fields]
+            updates.extend(f"{field}=excluded.{field}" for field in part_fields
+                           if field not in identity_updates and field in provided_fields)
+            updates.append("updated=excluded.updated")
             con.execute(f"""INSERT INTO parts({','.join(cols)}) VALUES({','.join('?' for _ in cols)})
-                ON CONFLICT(key) DO UPDATE SET
-                part_number=CASE WHEN upper(excluded.g_number)='G20C26-0001-SS1' THEN ''
-                    ELSE COALESCE(NULLIF(excluded.part_number,''),parts.part_number) END,
-                g_number=COALESCE(NULLIF(excluded.g_number,''),parts.g_number),
-                description=COALESCE(NULLIF(excluded.description,''),parts.description),
-                classification=COALESCE(NULLIF(excluded.classification,''),parts.classification),
-                hs_code=COALESCE(NULLIF(excluded.hs_code,''),parts.hs_code),{updates},updated=excluded.updated""",
+                ON CONFLICT(key) DO UPDATE SET {','.join(updates)}""",
                         values)
         for item in parsed["assemblies"]:
+            provided_fields = item.get("_provided_fields", set(item))
             fields = tuple(field for field in (
                 "name", "drawing_ref", "hs_code", "weight_kg", "reference_landed_usd", "web_rrp_aud",
                 "exw_cny", "labour_hours", "po_value_usd_override", "landed_checkpoint_usd_override",
                 "duty_exempt", "local_supply")
-                           if field in item)
+                           if field in item and field in provided_fields)
             cols = ("code", "type") + fields
             values = [item["code"], "ASSEMBLY", *(item[field] for field in fields)]
             updates = ",".join(f"{field}=excluded.{field}" for field in fields)
@@ -1552,14 +1621,17 @@ def commit_cost_workbook(preview_id: str, con: sqlite3.Connection) -> dict:
                 con.execute("""INSERT INTO assemblies(code,type,name,local_supply) VALUES(?,'KIT',?,1)
                     ON CONFLICT(code) DO UPDATE SET local_supply=1""", (item["code"], item["name"]))
                 continue
-            fields = ("name", "labour_cny", "reference_landed_usd", "web_rrp_aud", "local_supply")
-            con.execute("""INSERT INTO assemblies(code,type,name,labour_cny,reference_landed_usd,web_rrp_aud,local_supply)
-                VALUES(?,'KIT',?,?,?,?,?) ON CONFLICT(code) DO UPDATE SET type='KIT',
-                name=COALESCE(NULLIF(excluded.name,''),assemblies.name),
-                labour_cny=excluded.labour_cny,reference_landed_usd=excluded.reference_landed_usd,
-                web_rrp_aud=excluded.web_rrp_aud,local_supply=excluded.local_supply""",
-                        (item["code"], item["name"], item.get("labour_cny"),
-                         item.get("reference_landed_usd"), item.get("web_rrp_aud"), item.get("local_supply", 0)))
+            provided_fields = item.get("_provided_fields", set(item))
+            fields = tuple(field for field in
+                           ("name", "labour_cny", "reference_landed_usd", "web_rrp_aud", "local_supply")
+                           if field in item and field in provided_fields)
+            columns = ("code", "type", *fields)
+            values = (item["code"], "KIT", *(item[field] for field in fields))
+            updates = ["type='KIT'"]
+            updates.extend("name=COALESCE(NULLIF(excluded.name,''),assemblies.name)" if field == "name"
+                           else f"{field}=excluded.{field}" for field in fields)
+            con.execute(f"""INSERT INTO assemblies({','.join(columns)}) VALUES({','.join('?' for _ in columns)})
+                ON CONFLICT(code) DO UPDATE SET {','.join(updates)}""", values)
 
         obsolete = [row["key"] for row in con.execute("""SELECT p.key FROM parts p
             WHERE (upper(p.key) LIKE 'ASM-%' OR upper(p.key) LIKE 'KIT-%')
@@ -2139,9 +2211,34 @@ def parse_master_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
     def yes(value):
         return int(clean(value).upper() in ("Y", "YES", "TRUE", "1"))
 
+    def present(headers, aliases):
+        return {field for field, names in aliases.items() if any(name in headers for name in names)}
+
     parsed = {"parts": [], "assemblies": [], "bom": [], "settings": {}, "fx": [], "destinations": []}
     try:
         headers, rows = table("Parts")
+        part_aliases = {
+            "part_number": ("part number",), "g_number": ("g-number", "g number"),
+            "description": ("description",), "material": ("material",),
+            "classification": ("classification",), "supplier_type": ("supplier type",),
+            "supplier": ("supplier",), "suggested_code": ("suggested code",),
+            "hs_code": ("hs code",), "weight_kg": ("weight kg",), "notes": ("notes",),
+            "exw_cny": ("exw cny",), "tool_cny": ("tool cny",),
+            "tool_usd_override": ("tool usd override",),
+            "tool_unit_usd_override": ("tool per-unit override usd",),
+            "moq": ("moq",), "labour_hours": ("labour hrs", "labour hours"),
+            "markup_cny_override": ("markup override cny",),
+            "exw_usd_override": ("exw override usd",),
+            "freight_usd_override": ("freight override usd",),
+            "packaging_usd": ("packaging usd",), "duty_exempt": ("duty exempt (y/n)", "duty exempt"),
+            "local_supply": ("local supply (y/n)", "local supply"),
+            "web_rrp_aud": ("sheet rrp aud", "web rrp aud"),
+            "catalogue_rrp_aud": ("catalogue rrp aud",),
+            "po_value_usd_override": ("po override usd",),
+            "landed_checkpoint_usd_override": ("landed checkpoint override usd",),
+            "landed_usd_override": ("landed override usd",), "cost_notes": ("cost notes",),
+        }
+        part_fields_present = present(headers, part_aliases)
         for row in rows:
             part_number = clean(value(row, headers, "part number"))
             g_number = clean(value(row, headers, "g-number", "g number")).upper()
@@ -2178,6 +2275,7 @@ def parse_master_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
                 "landed_checkpoint_usd_override": number(value(row, headers, "landed checkpoint override usd")),
                 "landed_usd_override": number(value(row, headers, "landed override usd")),
                 "cost_notes": clean(value(row, headers, "cost notes")),
+                "_provided_fields": part_fields_present,
             }
             if unit_cost is not None:
                 part["quote"] = {"unit_cost": unit_cost,
@@ -2188,6 +2286,19 @@ def parse_master_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
             parsed["parts"].append(part)
 
         headers, rows = table("Assemblies")
+        assembly_aliases = {
+            "name": ("name",), "type": ("type",), "revision": ("revision",),
+            "drawing_ref": ("drawing ref",), "notes": ("notes",), "hs_code": ("hs code",),
+            "weight_kg": ("weight kg",), "exw_cny": ("exw cny",),
+            "labour_hours": ("labour hrs",), "labour_cny": ("labour+packaging cny",),
+            "packaging_usd": ("packaging usd",), "web_rrp_aud": ("sheet rrp aud", "web rrp aud"),
+            "catalogue_rrp_aud": ("catalogue rrp aud",), "reference_landed_usd": ("your landed usd",),
+            "po_value_usd_override": ("po override usd",),
+            "landed_checkpoint_usd_override": ("landed checkpoint override usd",),
+            "local_supply": ("local supply (y/n)", "local supply"),
+            "duty_exempt": ("duty exempt (y/n)", "duty exempt"),
+        }
+        assembly_fields_present = present(headers, assembly_aliases)
         for row in rows:
             code = clean(value(row, headers, "code")).upper()
             if not code:
@@ -2210,6 +2321,7 @@ def parse_master_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
                 "landed_checkpoint_usd_override": number(value(row, headers, "landed checkpoint override usd")),
                 "local_supply": yes(value(row, headers, "local supply (y/n)", "local supply")),
                 "duty_exempt": yes(value(row, headers, "duty exempt (y/n)", "duty exempt")),
+                "_provided_fields": assembly_fields_present,
             })
 
         headers, rows = table("BOM")
@@ -2272,14 +2384,16 @@ def preview_master_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
         if changed:
             changes.append({"table": table, "key": key, "changes": changed})
 
-    part_fields = tuple(field for field in parsed["parts"][0] if field not in ("key", "quote")) \
+    part_fields = tuple(field for field in parsed["parts"][0]
+                        if field not in ("key", "quote", "_provided_fields")) \
         if parsed["parts"] else ()
     for part in parsed["parts"]:
         existing = con.execute("SELECT * FROM parts WHERE key=?", (part["key"],)).fetchone()
         compare("parts", part["key"], part, dict(existing) if existing else None, part_fields)
         if part.get("quote") and not price_exists(con, {"part_key": part["key"], **part["quote"]}):
             changes.append({"table": "part_costs", "key": part["key"], "changes": [{"field": "quote"}]})
-    assembly_fields = tuple(field for field in parsed["assemblies"][0] if field != "code") \
+    assembly_fields = tuple(field for field in parsed["assemblies"][0]
+                            if field not in ("code", "_provided_fields")) \
         if parsed["assemblies"] else ()
     for assembly in parsed["assemblies"]:
         existing = con.execute("SELECT * FROM assemblies WHERE code=?", (assembly["code"],)).fetchone()
@@ -2333,17 +2447,21 @@ def commit_master_workbook(preview_id: str, con: sqlite3.Connection) -> dict:
     parsed = pending["parsed"]
     con.execute("SAVEPOINT master_workbook_import")
     try:
-        part_fields = tuple(field for field in parsed["parts"][0] if field not in ("key", "quote")) \
+        part_fields = tuple(field for field in parsed["parts"][0]
+                            if field not in ("key", "quote", "_provided_fields")) \
             if parsed["parts"] else ()
         for part in parsed["parts"]:
             base_fields = ("part_number", "g_number", "description", "material", "classification", "supplier",
                            "supplier_type", "hs_code", "weight_kg", "suggested_code", "notes")
-            fields = (*base_fields, *(field for field in part_fields if field not in base_fields))
+            candidates = tuple(dict.fromkeys((*base_fields, *part_fields)))
+            provided_fields = part.get("_provided_fields", set(candidates))
+            fields = tuple(field for field in candidates if field in provided_fields)
             values = {field: part.get(field) for field in fields}
             existing = con.execute("SELECT key FROM parts WHERE key=?", (part["key"],)).fetchone()
             if existing:
-                con.execute(f"UPDATE parts SET {','.join(field+'=?' for field in fields)},updated=? WHERE key=?",
-                            (*[values[field] for field in fields], now(), part["key"]))
+                if fields:
+                    con.execute(f"UPDATE parts SET {','.join(field+'=?' for field in fields)},updated=? WHERE key=?",
+                                (*[values[field] for field in fields], now(), part["key"]))
             else:
                 cols = ("key", *fields, "updated")
                 con.execute(f"INSERT INTO parts({','.join(cols)}) VALUES({','.join('?' for _ in cols)})",
@@ -2359,13 +2477,16 @@ def commit_master_workbook(preview_id: str, con: sqlite3.Connection) -> dict:
                            "duty_exempt", "local_supply")
         for assembly in parsed["assemblies"]:
             existing = con.execute("SELECT code FROM assemblies WHERE code=?", (assembly["code"],)).fetchone()
-            values = [assembly.get(field) for field in assembly_fields]
+            provided_fields = assembly.get("_provided_fields", set(assembly_fields))
+            fields = tuple(field for field in assembly_fields if field in provided_fields)
+            values = [assembly.get(field) for field in fields]
             if existing:
-                con.execute(f"UPDATE assemblies SET {','.join(field+'=?' for field in assembly_fields)} WHERE code=?",
-                            (*values, assembly["code"]))
+                if fields:
+                    con.execute(f"UPDATE assemblies SET {','.join(field+'=?' for field in fields)} WHERE code=?",
+                                (*values, assembly["code"]))
             else:
-                fields = ("code", *assembly_fields)
-                con.execute(f"INSERT INTO assemblies({','.join(fields)}) VALUES({','.join('?' for _ in fields)})",
+                columns = ("code", *fields)
+                con.execute(f"INSERT INTO assemblies({','.join(columns)}) VALUES({','.join('?' for _ in columns)})",
                             (assembly["code"], *values))
         incoming_bom = parsed["bom"]
         current_bom = dict_rows(con.execute("""SELECT assembly_code,item,qty,part_key,part_number_raw,description,material,section,notes

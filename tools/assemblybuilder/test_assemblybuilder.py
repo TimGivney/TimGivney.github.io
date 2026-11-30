@@ -553,6 +553,32 @@ class AssemblyBuilderTests(unittest.TestCase):
             80)
         second = ab.preview_cost_workbook(path, self.con)
         self.assertEqual(second["counts"]["changed"], 0)
+
+    def test_cost_workbook_missing_columns_preserve_existing_values(self):
+        full = openpyxl.Workbook()
+        master = full.active
+        master.title = "Master"
+        master.append(["Part Number", "Drawing Number", "PartsBender Description", "Packaged Weight kg",
+                       "Pattern/Die/Tool Cost CNY", "Cost/Unit EXW China CNY", "RRP Web AUD"])
+        master.append(["G-SYN-002", "PB-SYN-002", "Synthetic part", 0.75, 42, 20, 150])
+        full_path = Path(self.temp.name) / "cost-full.xlsx"
+        full.save(full_path)
+        first = ab.preview_cost_workbook(full_path, self.con)
+        ab.commit_cost_workbook(first["preview_id"], self.con)
+
+        sparse = openpyxl.Workbook()
+        master = sparse.active
+        master.title = "Master"
+        master.append(["Part Number", "EXW CNY"])
+        master.append(["G-SYN-002", 99])
+        sparse_path = Path(self.temp.name) / "cost-sparse.xlsx"
+        sparse.save(sparse_path)
+        second = ab.preview_cost_workbook(sparse_path, self.con)
+        ab.commit_cost_workbook(second["preview_id"], self.con)
+
+        part = self.con.execute("""SELECT weight_kg,tool_cny,web_rrp_aud,exw_cny
+                                   FROM parts WHERE key='G-SYN-002'""").fetchone()
+        self.assertEqual(tuple(part), (0.75, 42, 150, 99))
         self.assertEqual((second["counts"]["parts"], second["counts"]["kits"],
                           second["counts"]["assemblies"]), (0, 0, 0))
 
