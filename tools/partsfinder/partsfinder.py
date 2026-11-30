@@ -903,7 +903,7 @@ def q_part(con, key: str) -> dict:
         [key] * 4)
     for e in back:
         equiv.setdefault(e[0], {"key": e[0], "part": e[1], "oem": e[2], "desc": e[3], "rows": e[4], "dir": "ref"})
-    # same PB or G number on different part entries = the same physical part (e.g. BBA 1852600741 <-> G2C06-0009-BS via PB435)
+    # same PB or G number on different part entries = the same physical part (OEM number <-> G-number via a shared PB)
     for fld in ("pb", "gnum"):
         vals = [r[fld] for r in rows if r[fld]]
         for v in vals:
@@ -1499,7 +1499,7 @@ async function loadStats(){stats=await api('/stats');$('#issuecount').textConten
 let t;function bindSearch(){const i=$('#q');if(!i)return;i.focus();i.setSelectionRange(i.value.length,i.value.length);i.oninput=()=>{q=i.value;clearTimeout(t);t=setTimeout(doSearch,180);if(location.hash!=='#/'&&!location.hash.startsWith('#/q/'))location.hash='#/'}}
 let seq=0;
 async function doSearch(){const out=$('#results');if(!out)return;const s=q.trim();const my=++seq;const put=h=>{if(my===seq&&$('#results'))$('#results').innerHTML=h};
- if(s.length<2){out.innerHTML=`<div class="dim small">Try: ${['50818625','3911650100SP','BA200E D328','12 0282 3065','mechanical seal','Pioneer','common BA150 BA200'].map(x=>`<button class="chip" onclick="q='${x}';render();doSearch()">${x}</button>`).join(' ')}</div>`;return}
+ if(s.length<2){out.innerHTML=`<div class="dim small">Try: ${['mechanical seal','impeller','Pioneer','common BA150 BA200'].map(x=>`<button class="chip" onclick="q='${x}';render();doSearch()">${x}</button>`).join(' ')}</div>`;return}
  const m=s.match(/^(?:common|parts common to)\s+(\S+)\s+(?:and\s+|&\s+|vs\s+)?(\S+)$/i);
  if(m){const d=await api(`/common?a=${encodeURIComponent(m[1])}&b=${encodeURIComponent(m[2])}`);
   put(`<section><h3>Parts common to ${esc(d.a)} and ${esc(d.b)} · ${d.parts.length}</h3><p class="small">${d.only_a} only on ${esc(d.a)} · ${d.only_b} only on ${esc(d.b)}</p><ul class="list">${d.parts.map(partRow).join('')||'<li class="dim">None found.</li>'}</ul></section>`);return}
