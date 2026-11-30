@@ -646,6 +646,25 @@ class AssemblyBuilderTests(unittest.TestCase):
         part = self.con.execute("SELECT part_number,exw_cny FROM parts WHERE key='G-SYN-DRAWING'").fetchone()
         self.assertEqual(tuple(part), ("PB-KEEP", 20))
 
+    def test_compact_cost_sheet_comments_do_not_clear_local_supply(self):
+        self.con.execute("""INSERT INTO parts(key,part_number,g_number,local_supply)
+                            VALUES('G-SYN-LOCAL','PB-LOCAL','G-SYN-LOCAL',1)""")
+        self.con.commit()
+
+        workbook = openpyxl.Workbook()
+        master = workbook.active
+        master.title = "Master"
+        master.append(["Part Number", "Drawing Number", "EXW CNY", "Comments"])
+        master.append(["G-SYN-LOCAL", "PB-LOCAL", 20, ""])
+        path = Path(self.temp.name) / "cost-compact-comments.xlsx"
+        workbook.save(path)
+
+        preview = ab.preview_cost_workbook(path, self.con)
+        ab.commit_cost_workbook(preview["preview_id"], self.con)
+        local_supply = self.con.execute(
+            "SELECT local_supply FROM parts WHERE key='G-SYN-LOCAL'").fetchone()[0]
+        self.assertEqual(local_supply, 1)
+
     def test_catalogue_pdf_extracts_native_product_image_idempotently(self):
         try:
             import pymupdf

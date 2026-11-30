@@ -1153,11 +1153,11 @@ def parse_cost_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
         po_col = col("pb po", "value", "usd")
         landed_col = col("landed cost/unit", "usd", exclude=("total",))
         total_landed_col = col("total landed cost/unit", "usd")
+        local_landed_col = landed_col if landed_col is not None else total_landed_col
         freight_usd_col = _cost_header_index(headers, ("freight", "usd"))
         web_col = col("rrp web", "aud")
         cost_notes_col = _cost_header_index(headers, ("comments",))
-        local_supply_columns_present = any(index in headers.values() for index in (12, 14, 21))
-        local_supply_input_present = local_supply_columns_present or bool(comments)
+        local_supply_columns_present = exw_col is not None and local_landed_col is not None
 
         def value(row, index):
             return row[index] if index is not None and index < len(row) else None
@@ -1195,10 +1195,12 @@ def parse_cost_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
             description = clean(value(cached_row, desc_col))
             cost_note = clean(value(cached_row, cost_notes_col))
             comment = comments.get(row_index, "")
-            master_v, master_o, master_m = (value(cached_row, column) for column in (21, 14, 12))
-            local_supply = (master_v in (None, "") and
-                            (master_o not in (None, "") or master_m not in (None, ""))) or \
-                "sourced in australia" in f"{cost_note} {comment}".lower()
+            local_supply_comment = "sourced in australia" in f"{cost_note} {comment}".lower()
+            local_supply = (local_supply_columns_present and
+                            value(cached_row, local_landed_col) in (None, "") and
+                            any(value(cached_row, column) not in (None, "")
+                                for column in (exw_usd_col, exw_col) if column is not None)) or \
+                local_supply_comment
             if part_number.startswith("KIT-"):
                 if local_supply:
                     local_supply_kits.add(part_number)
@@ -1276,7 +1278,7 @@ def parse_cost_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
                     "cost_notes": cost_notes_col,
                 }.items() if index is not None
             }
-            if local_supply_input_present or cost_notes_col is not None or comment:
+            if local_supply_columns_present or local_supply_comment:
                 record["_provided_fields"].add("local_supply")
             if cost_notes_col is None and not comment:
                 record["_provided_fields"].discard("cost_notes")
@@ -1382,7 +1384,7 @@ def parse_cost_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
                             provided_fields.add("reference_landed_usd")
                         if web_idx is not None:
                             provided_fields.add("web_rrp_aud")
-                        if local_supply_input_present or cost_notes_col is not None:
+                        if local_supply_columns_present or code in local_supply_kits:
                             provided_fields.add("local_supply")
                         parsed["kits"].append({"code": code, "name": clean(value(row, name_idx)) or code,
                                                "labour_cny": number(value(row, labor_idx)),
