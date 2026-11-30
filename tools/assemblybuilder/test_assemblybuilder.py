@@ -194,6 +194,30 @@ class AssemblyBuilderTests(unittest.TestCase):
         self.assertEqual(roundtrip["counts"], {"assemblies": 2, "parts": 0, "prices": 0, "lines": 0, "flags": 0})
         self.assertEqual(ab.safe_cell("----"), "----")
 
+    def test_commit_import_without_assembly_selection_imports_all_bom_lines(self):
+        workbook = openpyxl.Workbook()
+        assemblies = workbook.active
+        assemblies.title = "Assemblies"
+        assemblies.append(["Code", "Name", "Type", "Revision"])
+        assemblies.append(["ASM-ALL", "All selected by default", "ASSEMBLY", "A"])
+        bom = workbook.create_sheet("BOM")
+        bom.append(["Assembly Code", "Item", "Qty", "Part Number", "Description"])
+        bom.append(["ASM-ALL", "1", 2, "PB-ALL", "Synthetic BOM part"])
+        path = Path(self.temp.name) / "starter-no-selection.xlsx"
+        workbook.save(path)
+
+        preview = ab.preview_import(path, self.con)
+        committed = ab.commit_import(preview["preview_id"], None, self.con)
+        self.assertEqual(committed["assemblies"], ["ASM-ALL"])
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM bom_lines WHERE assembly_code='ASM-ALL'").fetchone()[0],
+                         1)
+        self.assertIsNotNone(self.con.execute("SELECT 1 FROM parts WHERE key='PB-ALL'").fetchone())
+
+        source = Path(ab.__file__).read_text()
+        self.assertIn("async function commitImportV4(){await api('import/commit',json('POST',{preview_id:",
+                      source)
+        self.assertNotIn("assemblies:[]", source)
+
     def test_price_exists_ignores_quote_source(self):
         ab.insert_part_cost(self.con, "PB-QUOTE", 12.5, "AUD", "Supplier", 1, "2025-09-01", "Workbook")
         self.con.commit()
