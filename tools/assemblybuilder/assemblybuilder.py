@@ -1597,13 +1597,29 @@ def _draw_pdf_table(page, geometry: dict, rows: list[list[str]], title: str = ""
     texts = [[clean(value).replace("→", "->").replace("←", "<-") for value in row] for row in text_rows]
     font_size = float(geometry.get("font_size", 9))
     font_size = min(font_size, min((height - 2) / 1.2 for height in row_heights))
-    if font_size < 5:
-        raise ValueError("Drawing table rows are too short for 5 pt text. Enlarge the table box.")
-    while font_size > 5 and any(
-            max((len(line) for line in text.splitlines()), default=0) * font_size * 0.52 >
-            max(bounds[index + 1] - bounds[index] - 4, 1)
-            for row in texts for index, text in enumerate(row[:len(bounds) - 1]) if text):
-        font_size -= 0.25
+    def fits(candidate: float) -> bool:
+        measure_doc = module.open()
+        try:
+            measure_page = measure_doc.new_page(width=page.rect.width, height=page.rect.height)
+            top = y0
+            for row, row_height in zip(texts, row_heights):
+                bottom = top + row_height
+                for column, left in enumerate(bounds[:-1]):
+                    right = bounds[column + 1]
+                    rect = module.Rect(left + 2, top + 0.25, right - 2, bottom - 0.25)
+                    if rect.width <= 0 or rect.height <= 0:
+                        return False
+                    align = geometry.get("alignments", [0] * (len(bounds) - 1))[column]
+                    if measure_page.insert_textbox(rect, row[column] if column < len(row) else "",
+                                                    fontname="helv", fontsize=candidate, align=align) < 0:
+                        return False
+                top = bottom
+            return True
+        finally:
+            measure_doc.close()
+
+    while font_size >= 5 and not fits(font_size):
+        font_size = round(font_size - 0.25, 2)
     if font_size < 5:
         raise ValueError("Drawing table text does not fit at 5 pt. Enlarge the table box or shorten the text.")
     top = y0
@@ -1617,7 +1633,7 @@ def _draw_pdf_table(page, geometry: dict, rows: list[list[str]], title: str = ""
             align = geometry.get("alignments", [0] * (len(bounds) - 1))[column]
             color = (1, 0, 0) if row_index >= title_rows and row_index > 0 and \
                 clean(row[0] if row else "") in (changed_items or set()) else (0, 0, 0)
-            remainder = page.insert_textbox(module.Rect(left + 2, top + 1, right - 2, bottom - 1), text,
+            remainder = page.insert_textbox(module.Rect(left + 2, top + 0.25, right - 2, bottom - 0.25), text,
                                             fontname="helv", fontsize=font_size, align=align, color=color)
             if remainder < 0:
                 raise ValueError(f"Drawing table text does not fit in row {row_index + 1}, column {column + 1}. "
