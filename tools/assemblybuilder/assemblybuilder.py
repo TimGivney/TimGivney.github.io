@@ -4866,8 +4866,9 @@ class Handler(BaseHTTPRequestHandler):
                     except ValueError as exc:
                         flow_missing.append(f"{code}: {exc}")
                         continue
-                    if not flow_result.get("local_supply") and \
-                            (flow_result["landed_usd"] is None or flow_result["unpriced"]):
+                    if flow_result.get("local_supply"):
+                        continue
+                    if flow_result["landed_usd"] is None or flow_result["unpriced"]:
                         flow_missing.append(f"{code}: {flow_result['missing_reason']}")
                     else:
                         flow_total_usd += quantity * flow_result["landed_usd"]

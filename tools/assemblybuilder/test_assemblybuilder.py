@@ -916,6 +916,19 @@ class AssemblyBuilderTests(unittest.TestCase):
                     second_total = estimate["result"]["lines"]["landed"]
         self.assertGreater(second_total, first_total)
 
+    def test_order_estimate_treats_local_supply_kit_as_zero_cost(self):
+        self.con.execute("""INSERT INTO assemblies(code,name,type,local_supply)
+                            VALUES('KIT-LOCAL-ORDER','Local kit','KIT',1)""")
+        self.con.commit()
+        with self.http_server() as base:
+            query = urlencode({"order": json.dumps({"KIT-LOCAL-ORDER": 1}), "destination": "AU"})
+            status, content = self.request(base, "GET", "/api/costing/order?" + query)
+        estimate = json.loads(content)
+        self.assertEqual(status, 200)
+        self.assertIsInstance(estimate["total_landed_usd"], (int, float))
+        self.assertEqual(estimate["total_landed_usd"], 0)
+        self.assertEqual(estimate["missing"], [])
+
     def test_purchasing_fx_is_reachable_from_settings_render(self):
         source = Path(ab.__file__).read_text()
         self.assertIn("else if(tab==='SETTINGS')await settingsView()", source)
