@@ -1070,7 +1070,48 @@ def latest_file_revision(con: sqlite3.Connection, code: str, kind: str) -> dict 
                          AND upper(replace(kind,'_',' '))=?
                          ORDER BY COALESCE(uploaded,'') DESC,id DESC LIMIT 1""",
                       (code, kind.upper().replace("_", " "))).fetchone()
-    return dict(row) if row else None
+    if not row:
+        return None
+    result = dict(row)
+    if kind.upper().replace("_", " ") == "DRAWING":
+        result["revision"] = _drawing_revision(result)
+    return result
+
+
+def _drawing_revision(file_row: dict) -> str:
+    stored_path = DATA / (file_row.get("stored_path") or "")
+    if stored_path.is_file() and stored_path.suffix.lower() == ".pdf":
+        try:
+            module = _pymupdf()
+            document = module.open(stored_path)
+            try:
+                spans = [span for page in document for block in page.get_text("dict").get("blocks", [])
+                         for line in block.get("lines", []) for span in line.get("spans", [])]
+                for span in spans:
+                    match = re.search(r"\bREV(?:ISION)?\s*[:#-]?\s*([A-Z]{1,3}|\d{1,3})\b",
+                                      clean(span.get("text")), re.I)
+                    if match:
+                        return match.group(1).upper()
+                labels = [span for span in spans if "revision" in clean(span.get("text")).lower()]
+                values = [span for span in spans if re.fullmatch(r"[A-Z]{1,3}|\d{1,3}",
+                                                                  clean(span.get("text")).upper())]
+                candidates = []
+                for label in labels:
+                    label_rect = module.Rect(label["bbox"])
+                    for value in values:
+                        value_rect = module.Rect(value["bbox"])
+                        if value_rect.x0 >= label_rect.x0 - 10 and abs(value_rect.y0 - label_rect.y0) <= 50:
+                            candidates.append((abs(value_rect.x0 - label_rect.x1) +
+                                               abs(value_rect.y0 - label_rect.y0), clean(value.get("text"))))
+                if candidates:
+                    return min(candidates)[1].upper()
+            finally:
+                document.close()
+        except (RuntimeError, OSError, ValueError):
+            pass
+    filename = Path(file_row.get("filename") or "").stem
+    match = re.search(r"\bREV(?:ISION)?[\s._-]*([A-Z]{1,3}|\d{1,3})\b", filename, re.I)
+    return match.group(1).upper() if match else clean(file_row.get("revision"))
 
 
 def pending_bom_changes(con: sqlite3.Connection, code: str) -> dict:
@@ -1265,22 +1306,24 @@ def bom_check(con: sqlite3.Connection, code: str | None = None, show_accepted: b
                                  (assembly_code,)).fetchall()
         for flag in unresolved:
             add(assembly_code, flag["item"], None, None, "amber", "unresolved_flag", clean(flag["issue"]))
+        is_kit = clean(assembly.get("type")).upper() == "KIT"
         drawing = latest_file_revision(con, assembly_code, "DRAWING")
         pack = latest_file_revision(con, assembly_code, "PRODUCTION PACK")
         revision = clean(assembly.get("revision"))
-        if not drawing:
-            add(assembly_code, "", None, None, "amber", "missing_drawing", "No DRAWING file is attached.")
-        elif clean(drawing.get("revision")) != revision:
-            add(assembly_code, "", None, None, "red", "drawing_revision_mismatch",
-                f"BOM revision {revision or '(blank)'} differs from drawing revision "
-                f"{clean(drawing.get('revision')) or '(blank)'}.")
-        if pack and clean(pack.get("revision")) != revision:
-            add(assembly_code, "", None, None, "red", "pack_revision_mismatch",
-                f"BOM revision {revision or '(blank)'} differs from Production Pack revision "
-                f"{clean(pack.get('revision')) or '(blank)'}.")
-        if assembly.get("type") == "ASSEMBLY" and not pack:
-            add(assembly_code, "", None, None, "info", "missing_production_pack",
-                "No production pack is attached.")
+        if not is_kit:
+            if not drawing:
+                add(assembly_code, "", None, None, "amber", "missing_drawing", "No DRAWING file is attached.")
+            elif clean(drawing.get("revision")) != revision:
+                add(assembly_code, "", None, None, "red", "drawing_revision_mismatch",
+                    f"BOM revision {revision or '(blank)'} differs from drawing revision "
+                    f"{clean(drawing.get('revision')) or '(blank)'}.")
+            if pack and clean(pack.get("revision")) != revision:
+                add(assembly_code, "", None, None, "red", "pack_revision_mismatch",
+                    f"BOM revision {revision or '(blank)'} differs from Production Pack revision "
+                    f"{clean(pack.get('revision')) or '(blank)'}.")
+            if assembly.get("type") == "ASSEMBLY" and not pack:
+                add(assembly_code, "", None, None, "info", "missing_production_pack",
+                    "No production pack is attached.")
 
     ignores = {(row["code"], row["item"], row["check"], row["message"])
                for row in con.execute('SELECT code,item,"check",message FROM check_ignores')}
@@ -1301,8 +1344,11 @@ def dashboard_rows(con: sqlite3.Connection) -> list[dict]:
         drawing, pack = latest_file_revision(con, code, "DRAWING"), latest_file_revision(con, code, "PRODUCTION PACK")
         pending = pending_bom_changes(con, code)
         revision = clean(assembly["revision"])
-        drawing_rev = clean(drawing.get("revision")) if drawing else ""
-        pack_rev = clean(pack.get("revision")) if pack else ""
+        is_kit = clean(assembly["type"]).upper() == "KIT"
+        if is_kit:
+            drawing = pack = None
+        drawing_rev = "n/a" if is_kit else clean(drawing.get("revision")) if drawing else ""
+        pack_rev = "n/a" if is_kit else clean(pack.get("revision")) if pack else ""
         findings = bom_check(con, code)
         counts = {severity: sum(row["severity"] == severity for row in findings)
                   for severity in ("red", "amber", "info")}
@@ -1829,25 +1875,37 @@ def update_drawing_pdf(con: sqlite3.Connection, code: str, file_id: int, revisio
             page.add_redact_annot(module.Rect(x0, y0, x1, y1), fill=(1, 1, 1))
         warnings = []
         title_replacements = []
-        old_revision = clean(row["revision"])
+        old_revision = _drawing_revision(dict(row))
         for page_index, page in enumerate(document):
             text_dict = page.get_text("dict")
             spans = [span for block in text_dict.get("blocks", []) for line in block.get("lines", [])
                      for span in line.get("spans", [])]
             labels = [span for span in spans if "revision" in clean(span.get("text")).lower()]
             replacement = None
+            direct = next((span for span in spans if old_revision and
+                           module.Rect(span["bbox"]).width >= module.Rect(span["bbox"]).height and
+                           re.search(rf"\bREV(?:ISION)?\s*[:#-]?\s*{re.escape(old_revision)}\b",
+                                     clean(span.get("text")), re.I)), None)
+            if direct:
+                text = clean(direct.get("text"))
+                replacement_text = re.sub(rf"(\bREV(?:ISION)?\s*[:#-]?\s*){re.escape(old_revision)}\b",
+                                          rf"\g<1>{revision}", text, flags=re.I)
+                replacement = (module.Rect(direct["bbox"]), float(direct.get("size", 8)), replacement_text)
+                page.add_redact_annot(replacement[0], fill=(1, 1, 1))
             for label in labels:
+                if replacement:
+                    break
                 label_rect = module.Rect(label["bbox"])
                 candidates = [span for span in spans if clean(span.get("text")) == old_revision and old_revision and
                               module.Rect(span["bbox"]).x0 >= label_rect.x0 - 10 and
-                              abs(module.Rect(span["bbox"]).y0 - label_rect.y0) <= 22]
+                              abs(module.Rect(span["bbox"]).y0 - label_rect.y0) <= 50]
                 if candidates:
                     target = min(candidates, key=lambda span: abs(module.Rect(span["bbox"]).x0 - label_rect.x1))
-                    replacement = (module.Rect(target["bbox"]), float(target.get("size", 8)))
+                    replacement = (module.Rect(target["bbox"]), float(target.get("size", 8)), revision)
                     page.add_redact_annot(replacement[0], fill=(1, 1, 1))
                     break
             if replacement:
-                title_replacements.append((page_index, replacement[0], replacement[1]))
+                title_replacements.append((page_index, *replacement))
             elif old_revision:
                 warnings.append(f"Revision text {old_revision} was not found beside a REVISION label on page {page_index + 1}.")
         for page in document:
@@ -1866,8 +1924,8 @@ def update_drawing_pdf(con: sqlite3.Connection, code: str, file_id: int, revisio
         for history_table in history:
             _draw_pdf_table(document[history_table["page"]], history_table["geometry"],
                             history_table["rows"])
-        for page_index, rect, font_size in title_replacements:
-            document[page_index].insert_text((rect.x0, rect.y1 - 1), revision,
+        for page_index, rect, font_size, text in title_replacements:
+            document[page_index].insert_text((rect.x0, rect.y1 - 1), text,
                                              fontname="helv", fontsize=max(5, font_size))
         updated = document.tobytes(garbage=4, deflate=True)
         result_doc = module.open(stream=updated, filetype="pdf")
