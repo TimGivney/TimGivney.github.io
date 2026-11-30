@@ -2386,7 +2386,10 @@ def preview_master_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
 
     def compare(table, key, incoming, existing, fields):
         changed = []
+        provided_fields = incoming.get("_provided_fields")
         for field in fields:
+            if provided_fields is not None and field not in provided_fields:
+                continue
             new = incoming.get(field)
             old = existing.get(field) if existing else None
             if isinstance(new, (int, float)) or isinstance(old, (int, float)):

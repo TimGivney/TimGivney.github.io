@@ -1469,6 +1469,40 @@ class AssemblyBuilderTests(unittest.TestCase):
         ab.commit_master_workbook(changed["preview_id"], self.con)
         self.assertEqual(self.con.execute("SELECT exw_cny FROM parts WHERE key='G-1'").fetchone()[0], 125)
 
+    def test_master_preview_ignores_fields_from_omitted_columns(self):
+        self.con.execute("""INSERT INTO parts(key,part_number,g_number,description,material,supplier,exw_cny)
+                            VALUES('G-OPTIONAL','PB-OPTIONAL','G-OPTIONAL','Optional test','Steel','Supplier A',10)""")
+        self.con.execute("""INSERT INTO assemblies(code,name,type,notes)
+                            VALUES('ASM-OPTIONAL','Optional assembly','ASSEMBLY','Keep this note')""")
+        self.con.commit()
+
+        path = Path(self.temp.name) / "master-optional-columns.xlsx"
+        path.write_bytes(ab.master_workbook_export(self.con))
+        workbook = openpyxl.load_workbook(path)
+
+        parts = workbook["Parts"]
+        part_headers = {cell.value: cell.column for cell in parts[1]}
+        parts.delete_cols(part_headers["Material"])
+        parts = workbook["Parts"]
+        part_headers = {cell.value: cell.column for cell in parts[1]}
+        parts.delete_cols(part_headers["Supplier"])
+        parts = workbook["Parts"]
+        part_headers = {cell.value: cell.column for cell in parts[1]}
+        part_row = next(row[0].row for row in parts.iter_rows(min_row=2)
+                        if row[part_headers["Part Key"] - 1].value == "G-OPTIONAL")
+        parts.cell(part_row, part_headers["EXW CNY"]).value = 25
+
+        assemblies = workbook["Assemblies"]
+        assembly_headers = {cell.value: cell.column for cell in assemblies[1]}
+        assemblies.delete_cols(assembly_headers["Notes"])
+        workbook.save(path)
+
+        preview = ab.preview_master_workbook(path, self.con)
+        self.assertEqual(len(preview["changes"]), 1)
+        self.assertEqual(preview["changes"][0]["table"], "parts")
+        self.assertEqual(preview["changes"][0]["key"], "G-OPTIONAL")
+        self.assertEqual([change["field"] for change in preview["changes"][0]["changes"]], ["exw_cny"])
+
     def test_master_workbook_preserves_explicit_part_key_distinct_from_g_number(self):
         key = "PB123|X"
         self.con.execute("""INSERT INTO parts(key,part_number,g_number,description,exw_cny)
