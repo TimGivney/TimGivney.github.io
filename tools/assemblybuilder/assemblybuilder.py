@@ -1833,7 +1833,7 @@ def update_drawing_pdf(con: sqlite3.Connection, code: str, file_id: int, revisio
                 warnings.append(f"Revision text {old_revision} was not found beside a REVISION label on page {page_index + 1}.")
         for page in document:
             if page.first_annot:
-                page.apply_redactions(images=0, graphics=1, text=0)
+                page.apply_redactions(images=0, graphics=0, text=0)
         pending = pending_bom_changes(con, code)
         changed_items = {clean(change["item"]) for change in pending["changes"]} if highlight_changed else set()
         for part_table in parts:
