@@ -14,6 +14,7 @@ import math
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import sys
 import tempfile
@@ -105,7 +106,8 @@ CREATE TABLE IF NOT EXISTS check_ignores (
  note TEXT, ts TEXT, PRIMARY KEY(code,item,"check",message));
 CREATE TABLE IF NOT EXISTS issues (
  id INTEGER PRIMARY KEY, ts TEXT, ref TEXT, recipient TEXT, assembly_code TEXT, revision TEXT,
- drawing_rev TEXT, pack_rev TEXT, bom_hash TEXT);
+ drawing_rev TEXT, pack_rev TEXT, bom_hash TEXT, drawing_file_id INTEGER, drawing_sha256 TEXT,
+ pack_file_id INTEGER, pack_sha256 TEXT);
 CREATE TABLE IF NOT EXISTS dwg_tables (
  file_id INTEGER, page INTEGER, x0 REAL, y0 REAL, x1 REAL, y1 REAL,
  header_rows INTEGER, columns_json TEXT, revhist_json TEXT, PRIMARY KEY(file_id,page));
@@ -127,6 +129,8 @@ def db(path: str | Path | None = None) -> sqlite3.Connection:
                        "labour_currency": "TEXT DEFAULT 'AUD'", "active": "INTEGER DEFAULT 1"},
         "bom_lines": {"section": "TEXT DEFAULT 'BUILD'", "notes": "TEXT", "sort": "INTEGER DEFAULT 0"},
         "destinations": {"fx_buffer_pct": "REAL DEFAULT 0", "target_margin_pct": "REAL DEFAULT 0"},
+        "issues": {"drawing_file_id": "INTEGER", "drawing_sha256": "TEXT",
+                   "pack_file_id": "INTEGER", "pack_sha256": "TEXT"},
     }
     for table, columns in additions.items():
         present = {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
@@ -180,7 +184,7 @@ def parse_date(value) -> str:
 
 
 def safe_cell(value):
-    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r"):
+    if isinstance(value, str) and value.strip(" -") and value[:1] in ("=", "+", "-", "@", "\t", "\r"):
         return "'" + value
     return value
 
@@ -203,12 +207,10 @@ def insert_part_cost(con: sqlite3.Connection, part_key_value: str, unit_cost: fl
 def price_exists(con: sqlite3.Connection, price: dict) -> bool:
     return con.execute("""SELECT 1 FROM part_costs WHERE part_key=? AND unit_cost IS ?
                           AND upper(COALESCE(currency,'AUD'))=? AND COALESCE(supplier,'')=?
-                          AND moq IS ? AND COALESCE(date,'')=? AND COALESCE(source,'')=?
-                          AND COALESCE(note,'')=? LIMIT 1""",
+                          AND COALESCE(date,'')=? LIMIT 1""",
                        (price["part_key"], price["unit_cost"], clean(price.get("currency")).upper() or "AUD",
-                        clean(price.get("supplier")), price.get("moq"),
-                        parse_date(price.get("quote_date_raw", price.get("date"))),
-                        clean(price.get("source")), clean(price.get("note")))).fetchone() is not None
+                        clean(price.get("supplier")),
+                        parse_date(price.get("quote_date_raw", price.get("date"))))).fetchone() is not None
 
 
 def clean(value) -> str:
@@ -393,7 +395,11 @@ def _col(headers: dict[str, int], *names: str) -> int | None:
 
 def _value(row, headers: dict[str, int], *names: str):
     idx = _col(headers, *names)
-    return row[idx] if idx is not None and idx < len(row) else None
+    value = row[idx] if idx is not None and idx < len(row) else None
+    if isinstance(value, str) and len(value) > 1 and value[0] == "'" and \
+            value[1] in ("=", "+", "-", "@", "\t", "\r"):
+        return value[1:]
+    return value
 
 
 def read_workbook(path: str | Path) -> list[tuple[str, list[list]]]:
@@ -564,6 +570,15 @@ def fusion_compare(con: sqlite3.Connection, code: str, filename: str, content: b
             differences.append({"type": "description", "item": key[0],
                                 "master": master_line.get("description"),
                                 "fusion": fusion_line.get("description"), "label": "Fusion is out of date here"})
+        if clean(master_line.get("part_number")).upper() != clean(fusion_line.get("part_number")).upper():
+            differences.append({"type": "part_number", "item": key[0],
+                                "master": master_line.get("part_number"),
+                                "fusion": fusion_line.get("part_number"), "label": "Fusion is out of date here"})
+        if normalize_description(master_line.get("material") or "") != \
+                normalize_description(fusion_line.get("material") or ""):
+            differences.append({"type": "material", "item": key[0],
+                                "master": master_line.get("material"),
+                                "fusion": fusion_line.get("material"), "label": "Fusion is out of date here"})
     return differences
 
 
@@ -835,9 +850,8 @@ def workbook_export(con: sqlite3.Connection, order: dict[str, float] | None = No
         ws.append(list(row))
     ws = wb.create_sheet("BOM")
     ws.append(["Assembly Code", "Item", "Qty", "Part Number", "Description", "Material", "Section", "Notes"])
-    for row in con.execute("""SELECT b.assembly_code,b.item,b.qty,COALESCE(p.part_number,b.part_number_raw),
-                              COALESCE(p.description,b.description),COALESCE(p.material,b.material),b.section,b.notes
-                              FROM bom_lines b LEFT JOIN parts p ON p.key=b.part_key ORDER BY b.assembly_code,b.sort,b.id"""):
+    for row in con.execute("""SELECT b.assembly_code,b.item,b.qty,b.part_number_raw,b.description,b.material,
+                              b.section,b.notes FROM bom_lines b ORDER BY b.assembly_code,b.sort,b.id"""):
         ws.append(list(row))
     ws = wb.create_sheet("Parts")
     ws.append(["Part Number", "G-Number", "Description", "Material", "Classification", "Supplier Type",
@@ -1040,9 +1054,12 @@ def _assembly_tree(con: sqlite3.Connection, code: str, seen: set[str] | None = N
 
 
 def assembly_bom_hash(con: sqlite3.Connection, code: str) -> str:
-    lines = dict_rows(con.execute("""SELECT item,qty,part_key,description,material,section
-                                     FROM bom_lines WHERE assembly_code=? ORDER BY sort,id""", (code,)))
-    canonical = json.dumps(lines, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    lines = explode_bom(con, code)
+    exported = [{"item": clean(line.get("item")), "qty": float(line.get("qty") or 0),
+                 "part_key": clean(line.get("part_key")), "description": clean(line.get("description")),
+                 "g_number": clean(line.get("g_number")), "material": clean(line.get("material")),
+                 "section": clean(line.get("section"))} for line in lines]
+    canonical = json.dumps(exported, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
@@ -1291,10 +1308,13 @@ def dashboard_rows(con: sqlite3.Connection) -> list[dict]:
                               if row["check"] == "missing_price" and row["part_key"]})
         last_issue = con.execute("SELECT * FROM issues WHERE assembly_code=? ORDER BY id DESC LIMIT 1",
                                  (code,)).fetchone()
-        resend = bool(last_issue and (last_issue["revision"] != revision or
-                       last_issue["drawing_rev"] != (drawing_rev or None) or
-                       last_issue["pack_rev"] != (pack_rev or None) or
-                       last_issue["bom_hash"] != assembly_bom_hash(con, code)))
+        resend = bool(last_issue and (
+            clean(last_issue["revision"]) != revision or
+            clean(last_issue["drawing_rev"]) != drawing_rev or
+            clean(last_issue["pack_rev"]) != pack_rev or
+            clean(last_issue["drawing_sha256"]) != clean(drawing.get("sha256") if drawing else "") or
+            clean(last_issue["pack_sha256"]) != clean(pack.get("sha256") if pack else "") or
+            last_issue["bom_hash"] != assembly_bom_hash(con, code)))
         status = "green" if drawing and drawing_rev == revision and \
             (not pack or pack_rev == revision) and pending["count"] == 0 else "red"
         result.append({"code": code, "name": assembly["name"], "type": assembly["type"],
@@ -1314,11 +1334,14 @@ def record_issues(con: sqlite3.Connection, order: dict[str, float], ref: str, re
         if not assembly:
             continue
         drawing, pack = latest_file_revision(con, code, "DRAWING"), latest_file_revision(con, code, "PRODUCTION PACK")
-        con.execute("INSERT INTO issues(ts,ref,recipient,assembly_code,revision,drawing_rev,pack_rev,bom_hash) "
-                    "VALUES(?,?,?,?,?,?,?,?)",
+        con.execute("""INSERT INTO issues(ts,ref,recipient,assembly_code,revision,drawing_rev,pack_rev,bom_hash,
+                       drawing_file_id,drawing_sha256,pack_file_id,pack_sha256)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (now(), ref, recipient, code, assembly["revision"],
                      drawing["revision"] if drawing else None, pack["revision"] if pack else None,
-                     assembly_bom_hash(con, code)))
+                     assembly_bom_hash(con, code), drawing["id"] if drawing else None,
+                     drawing.get("sha256") if drawing else None, pack["id"] if pack else None,
+                     pack.get("sha256") if pack else None))
     con.commit()
 
 
@@ -1357,21 +1380,61 @@ def _header_field(value: str) -> str:
     return ""
 
 
-def _table_geometry(table, rows, header_index: int) -> dict:
+def _table_text_style(page, bbox, bounds, headers):
+    text = page.get_text("dict")
+    spans = [span for block in text.get("blocks", []) for line in block.get("lines", [])
+             for span in line.get("spans", []) if len(span.get("bbox", [])) == 4]
+    sizes = sorted(float(span.get("size", 0)) for span in spans
+                   if bbox[0] <= span["bbox"][0] <= bbox[2] and bbox[1] <= span["bbox"][1] <= bbox[3]
+                   and float(span.get("size", 0)) > 0)
+    font_size = sizes[len(sizes) // 2] if sizes else 9.0
+    alignments = []
+    for left, right in zip(bounds, bounds[1:]):
+        inside = [span for span in spans if left <= (span["bbox"][0] + span["bbox"][2]) / 2 <= right
+                  and bbox[1] <= span["bbox"][1] <= bbox[3]]
+        centered = sum(abs((span["bbox"][0] + span["bbox"][2]) / 2 - (left + right) / 2) < (right - left) * 0.12
+                       for span in inside)
+        field = _header_field(headers[len(alignments)])
+        alignments.append(1 if inside and centered / len(inside) >= 0.6 else
+                          1 if not inside and field in ("item", "qty") else 0)
+    return font_size, alignments
+
+
+def _table_geometry(page, table, rows, header_index: int) -> dict:
     module = _pymupdf()
     bbox = tuple(float(value) for value in table.bbox)
     col_count = int(table.col_count)
     cells = list(table.cells)
-    row_cells = cells[header_index * col_count:(header_index + 1) * col_count]
-    valid = [tuple(float(value) for value in cell) for cell in row_cells if cell and len(cell) == 4]
+    valid = [tuple(float(value) for value in cell) for cell in cells if cell and len(cell) == 4]
     bounds = sorted({round(value, 3) for cell in valid for value in (cell[0], cell[2])})
     if len(bounds) != col_count + 1:
-        bounds = [bbox[0] + (bbox[2] - bbox[0]) * i / col_count for i in range(col_count + 1)]
+        vertical, horizontal = _page_line_segments(page)
+        bounds = sorted({round(x, 3) for x, top, bottom in vertical
+                         if bbox[0] - 1 <= x <= bbox[2] + 1 and
+                         top <= bbox[1] + 2 and bottom >= bbox[3] - 2})
+        if len(bounds) != col_count + 1:
+            row_cells = cells[header_index * col_count:(header_index + 1) * col_count]
+            bounds = sorted({round(value, 3) for cell in row_cells if cell and len(cell) == 4
+                             for value in (cell[0], cell[2])})
+        if len(bounds) != col_count + 1:
+            bounds = [bbox[0] + (bbox[2] - bbox[0]) * i / col_count for i in range(col_count + 1)]
+    row_bounds = sorted({round(value, 3) for cell in valid for value in (cell[1], cell[3])})
+    if len(row_bounds) != int(table.row_count) + 1:
+        vertical, horizontal = _page_line_segments(page)
+        row_bounds = sorted({round(y, 3) for y, left, right in horizontal
+                             if bbox[1] - 1 <= y <= bbox[3] + 1 and
+                             left <= bbox[0] + 2 and right >= bbox[2] - 2})
+    if len(row_bounds) != int(table.row_count) + 1:
+        row_bounds = [bbox[1] + (bbox[3] - bbox[1]) * i / max(int(table.row_count), 1)
+                      for i in range(max(int(table.row_count), 1) + 1)]
     headers = [clean(value) for value in rows[header_index]]
+    font_size, alignments = _table_text_style(page, bbox, bounds, headers)
     return {"bbox": bbox, "x_bounds": bounds, "headers": headers,
             "fields": [_header_field(value) for value in headers],
             "row_count": max(int(table.row_count), 1), "col_count": col_count,
-            "header_index": header_index, "font_size": 9.0}
+            "header_index": header_index, "font_size": font_size, "row_bounds": row_bounds,
+            "row_heights": [bottom - top for top, bottom in zip(row_bounds, row_bounds[1:])],
+            "alignments": alignments}
 
 
 def _find_drawing_tables(document):
@@ -1388,12 +1451,24 @@ def _find_drawing_tables(document):
                 fields = [_header_field(value) for value in values]
                 if "item" in fields and "qty" in fields:
                     title = clean(rows[row_index - 1][0]) if row_index else ""
-                    parts.append({"page": page_index, "geometry": _table_geometry(table, rows, row_index),
+                    geometry = _table_geometry(page, table, rows, row_index)
+                    item_column = fields.index("item")
+                    geometry["source_items"] = [
+                        clean(data[item_column]) for data in rows[row_index + 1:]
+                        if item_column < len(data) and clean(data[item_column])]
+                    parts.append({"page": page_index, "geometry": geometry,
                                   "title": title if "parts list" in title.lower() else ""})
                     break
                 if "revision" in fields and "description" in fields and "date" in fields:
-                    history.append({"page": page_index, "geometry": _table_geometry(table, rows, row_index),
-                                    "rows": rows})
+                    geometry = _table_geometry(page, table, rows, row_index)
+                    history_rows = rows
+                    if (geometry["bbox"][2] - geometry["bbox"][0]) * \
+                            (geometry["bbox"][3] - geometry["bbox"][1]) > \
+                            page.rect.width * page.rect.height * 0.5:
+                        cropped = _cropped_history_table(page, rows, row_index)
+                        if cropped:
+                            geometry, history_rows = cropped
+                    history.append({"page": page_index, "geometry": geometry, "rows": history_rows})
                     break
     return parts, history
 
@@ -1417,6 +1492,74 @@ def _page_line_segments(page) -> tuple[list[tuple[float, float, float]], list[tu
     return vertical, horizontal
 
 
+def _cropped_history_table(page, rows, header_index):
+    labels = {"zone": "Zone", "sht": "Sht", "rev": "Rev", "description": "Description",
+              "date": "Date", "approved": "Approved"}
+    words = [word for word in page.get_text("words") if clean(word[4]).lower() in labels]
+    found = None
+    for anchor in (word for word in words if clean(word[4]).lower() == "zone"):
+        center = (anchor[1] + anchor[3]) / 2
+        group = {}
+        for word in words:
+            key = clean(word[4]).lower()
+            if abs((word[1] + word[3]) / 2 - center) <= 5:
+                group.setdefault(key, word)
+        if set(group) == set(labels):
+            found = group
+            break
+    if not found:
+        return None
+    header_words = sorted(found.values(), key=lambda word: word[0])
+    header_top = min(word[1] for word in header_words)
+    header_bottom = max(word[3] for word in header_words)
+    text_left = min(word[0] for word in header_words)
+    text_right = max(word[2] for word in header_words)
+    vertical, horizontal = _page_line_segments(page)
+    header_segments = [(y, start, end) for y, start, end in horizontal
+                       if (abs(y - header_top) <= 12 or abs(y - header_bottom) <= 12)
+                       and start <= text_left + 2 and end >= text_right - 2]
+    if len(header_segments) < 2:
+        return None
+    left = min(start for _, start, _ in header_segments)
+    right = max(end for _, _, end in header_segments)
+    header_lines = sorted({round(y, 3) for y, _, _ in header_segments})
+    if len(header_lines) < 2:
+        return None
+    header_top_line = max((line for line in header_lines if line <= header_top + 2), default=None)
+    header_bottom_line = min((line for line in header_lines if line >= header_bottom - 2), default=None)
+    if header_top_line is None or header_bottom_line is None:
+        return None
+    data_top = max((y for y, start, end in horizontal
+                    if y < header_top_line - 1 and start <= left + 2 and end >= right - 2), default=None)
+    if data_top is None:
+        return None
+    x_bounds = sorted({round(x, 3) for x, top, bottom in vertical
+                       if left - 2 <= x <= right + 2 and top <= header_top_line + 1 and
+                       bottom >= header_bottom_line - 1})
+    if len(x_bounds) != len(labels) + 1:
+        return None
+    header_row = [labels[key] for key, _ in sorted(found.items(), key=lambda item: item[1][0])]
+    raw_fields = [_header_field(value) for value in rows[header_index]]
+    field_positions = [index for index, field in enumerate(raw_fields) if field]
+    source_row_index = header_index - 1 if header_index > 0 else header_index + 1
+    if source_row_index < 0 or source_row_index >= len(rows):
+        return None
+    source = rows[source_row_index]
+    data_row = [clean(source[index]) if index < len(source) else "" for index in field_positions]
+    if len(data_row) != len(header_row) or not any(data_row):
+        return None
+    row_bounds = [data_top, header_top_line, header_bottom_line]
+    bbox = (x_bounds[0], row_bounds[0], x_bounds[-1], row_bounds[-1])
+    font_size, alignments = _table_text_style(page, bbox, x_bounds, header_row)
+    geometry = {"bbox": bbox, "x_bounds": x_bounds, "headers": header_row,
+                "fields": [_header_field(value) for value in header_row], "row_count": 2,
+                "col_count": len(header_row), "header_index": 1, "font_size": font_size,
+                "row_bounds": row_bounds,
+                "row_heights": [bottom - top for top, bottom in zip(row_bounds, row_bounds[1:])],
+                "alignments": alignments}
+    return geometry, [data_row, header_row]
+
+
 def _draw_pdf_table(page, geometry: dict, rows: list[list[str]], title: str = "",
                     changed_items: set[str] | None = None) -> None:
     module = _pymupdf()
@@ -1426,28 +1569,43 @@ def _draw_pdf_table(page, geometry: dict, rows: list[list[str]], title: str = ""
     row_total = len(rows) + title_rows
     if row_total <= 0:
         return
-    original_height = (y1 - y0) / max(geometry.get("row_count", row_total), 1)
-    row_height = min(original_height, (y1 - y0) / row_total)
+    original_heights = geometry.get("row_heights") or []
+    if len(original_heights) != geometry.get("row_count"):
+        original_heights = [(y1 - y0) / max(geometry.get("row_count", row_total), 1)] * \
+            max(geometry.get("row_count", row_total), 1)
+    if row_total <= len(original_heights):
+        row_heights = original_heights[:row_total]
+    else:
+        fixed_rows = min(row_total, max(1, geometry.get("header_index", 0) + 1) + title_rows)
+        fixed_heights = original_heights[:fixed_rows]
+        data_heights = original_heights[fixed_rows:] or original_heights[-1:]
+        data_height = sum(data_heights) / len(data_heights)
+        remaining = row_total - fixed_rows
+        total_height = sum(fixed_heights) + data_height * remaining
+        scale = min(1, (y1 - y0) / max(total_height, 1))
+        row_heights = [height * scale for height in fixed_heights] + [data_height * scale] * remaining
     text_rows = ([["Parts List"] + [""] * (len(bounds) - 2)] if title else []) + rows
     texts = [[clean(value).replace("→", "->").replace("←", "<-") for value in row] for row in text_rows]
-    font_size = min(float(geometry.get("font_size", 9)), 10, max(0, row_height - 2) * 0.5)
+    font_size = float(geometry.get("font_size", 9))
+    font_size = min(font_size, min((height - 2) / 1.2 for height in row_heights))
     if font_size < 5:
         raise ValueError("Drawing table rows are too short for 5 pt text. Enlarge the table box.")
     while font_size > 5 and any(
-            len(text) * font_size * 0.52 > max(bounds[index + 1] - bounds[index] - 4, 1)
+            max((len(line) for line in text.splitlines()), default=0) * font_size * 0.52 >
+            max(bounds[index + 1] - bounds[index] - 4, 1)
             for row in texts for index, text in enumerate(row[:len(bounds) - 1]) if text):
         font_size -= 0.25
     if font_size < 5:
         raise ValueError("Drawing table text does not fit at 5 pt. Enlarge the table box or shorten the text.")
-    for row_index, row in enumerate(texts):
-        top = y0 + row_index * row_height
+    top = y0
+    for row_index, (row, row_height) in enumerate(zip(texts, row_heights)):
         bottom = top + row_height
         for column, left in enumerate(bounds[:-1]):
             right = bounds[column + 1]
             rect = module.Rect(left, top, right, bottom)
             page.draw_rect(rect, color=(0, 0, 0), width=0.55)
             text = row[column] if column < len(row) else ""
-            align = 1 if geometry["fields"][column] in ("item", "qty") or row_index == title_rows else 0
+            align = geometry.get("alignments", [0] * (len(bounds) - 1))[column]
             color = (1, 0, 0) if row_index >= title_rows and row_index > 0 and \
                 clean(row[0] if row else "") in (changed_items or set()) else (0, 0, 0)
             remainder = page.insert_textbox(module.Rect(left + 2, top + 1, right - 2, bottom - 1), text,
@@ -1455,6 +1613,41 @@ def _draw_pdf_table(page, geometry: dict, rows: list[list[str]], title: str = ""
             if remainder < 0:
                 raise ValueError(f"Drawing table text does not fit in row {row_index + 1}, column {column + 1}. "
                                  "Enlarge the table box or shorten the text.")
+        top = bottom
+
+
+def _fit_history_summary(text: str, width: float, font_size: float, row_height: float) -> str:
+    text = clean(text).replace("→", "->").replace("←", "<-")
+    text = re.sub(r"\bquantity\b", "QTY", text, flags=re.I)
+    text = re.sub(r"\bdescription\b", "DESC", text, flags=re.I)
+    max_chars = max(1, int((width - 4) / max(font_size * 0.52, 1)))
+    max_lines = 2 if row_height >= font_size * 2.4 else 1
+    capacity = max_chars * max_lines
+    if len(text) <= capacity:
+        return text
+    changes = [part.strip() for part in text.split(";") if part.strip()]
+    if len(changes) > 1:
+        kept, remaining = changes[0], len(changes) - 1
+        suffix = f"; +{remaining} more"
+        if len(kept + suffix) > capacity:
+            suffix = f"; +{remaining}"
+        text = kept + suffix if len(kept + suffix) <= capacity else kept
+    if len(text) > capacity:
+        text = text[:max(1, capacity - 3)].rsplit(" ", 1)[0].rstrip(" ;,") + "..."
+    if max_lines == 2 and len(text) > max_chars and "\n" not in text:
+        words, lines, current = text.split(), [], ""
+        for word in words:
+            candidate = (current + " " + word).strip()
+            if len(candidate) > max_chars and current:
+                lines.append(current)
+                current = word
+            else:
+                current = candidate
+        if current:
+            lines.append(current)
+        if len(lines) <= 2:
+            return "\n".join(lines)
+    return text
 
 
 def update_drawing_pdf(con: sqlite3.Connection, code: str, file_id: int, revision: str,
@@ -1477,10 +1670,11 @@ def update_drawing_pdf(con: sqlite3.Connection, code: str, file_id: int, revisio
             parts = []
             cached_history = []
             for cached in cached_tables:
-                geometry = json.loads(cached["columns_json"] or "{}")
-                if geometry:
-                    parts.append({"page": cached["page"], "geometry": geometry,
-                                  "title": geometry.get("title", "")})
+                stored_geometry = json.loads(cached["columns_json"] or "{}")
+                for geometry in stored_geometry.get("tables", [stored_geometry]):
+                    if geometry:
+                        parts.append({"page": cached["page"], "geometry": geometry,
+                                      "title": geometry.get("title", "")})
                 revhist = json.loads(cached["revhist_json"] or "{}")
                 if revhist.get("geometry") and revhist.get("rows"):
                     cached_history.append({"page": cached["page"], "geometry": revhist["geometry"],
@@ -1500,9 +1694,9 @@ def update_drawing_pdf(con: sqlite3.Connection, code: str, file_id: int, revisio
                         "headers": [clean(value) for value in fields],
                         "fields": [_header_field(value) for value in fields],
                         "row_count": max(int(manual_table.get("row_count", 8)), 1), "font_size": 9}
+            x0, y0, x1, y1 = geometry["bbox"]
+            vertical, horizontal = _page_line_segments(document[page_index])
             if len(geometry["x_bounds"]) != len(fields) + 1:
-                x0, y0, x1, y1 = geometry["bbox"]
-                vertical, horizontal = _page_line_segments(document[page_index])
                 internal_x = sorted({x for x, top, bottom in vertical
                                      if x0 + 1 < x < x1 - 1 and top <= y0 + 4 and bottom >= y1 - 4})
                 detected = [x0, *internal_x, x1]
@@ -1511,21 +1705,40 @@ def update_drawing_pdf(con: sqlite3.Connection, code: str, file_id: int, revisio
                 else:
                     geometry["x_bounds"] = [x0 + (x1 - x0) * i / len(fields)
                                             for i in range(len(fields) + 1)]
-                row_lines = sorted({y for y, left, right in horizontal
-                                    if y0 <= y <= y1 and left <= x0 + 4 and right >= x1 - 4})
-                if manual_table.get("row_count") is None and len(row_lines) > 1:
-                    geometry["row_count"] = len(row_lines) - 1
+            row_bounds = sorted({round(y, 3) for y, left, right in horizontal
+                                 if y0 - 1 <= y <= y1 + 1 and left <= x0 + 4 and right >= x1 - 4})
+            if len(row_bounds) > 1:
+                row_bounds[0], row_bounds[-1] = round(y0, 3), round(y1, 3)
+                geometry["row_bounds"] = row_bounds
+                geometry["row_heights"] = [b - a for a, b in zip(row_bounds, row_bounds[1:])]
+                geometry["row_count"] = len(row_bounds) - 1
+            else:
+                geometry["row_heights"] = [(y1 - y0) / geometry["row_count"]] * geometry["row_count"]
+            geometry["font_size"], geometry["alignments"] = _table_text_style(
+                document[page_index], geometry["bbox"], geometry["x_bounds"], fields)
             parts = [{"page": page_index, "geometry": geometry, "title": ""}]
         if not parts:
             raise ValueError("No lined Item/Qty table was detected. Use manual table mapping with page, rectangle, and columns.")
-        code_rows = dict_rows(con.execute("""SELECT b.item,b.qty,b.part_number_raw,p.part_number,b.description,b.material
+        code_rows = dict_rows(con.execute("""SELECT b.item,b.qty,b.part_key,b.part_number_raw,p.part_number,b.description,b.material
                                             FROM bom_lines b LEFT JOIN parts p ON p.key=b.part_key
                                             WHERE b.assembly_code=? ORDER BY b.sort,b.id""", (code,)))
-        for part_table in parts:
+        table_for_item = {}
+        for table_index, part_table in enumerate(parts):
+            for item in part_table["geometry"].get("source_items", []):
+                if clean(item):
+                    table_for_item.setdefault(clean(item), table_index)
+        assigned_rows = [[] for _ in parts]
+        preceding_table = 0
+        for line in code_rows:
+            item = clean(line.get("item"))
+            table_index = table_for_item.get(item, preceding_table)
+            assigned_rows[table_index].append(line)
+            preceding_table = table_index
+        for table_index, part_table in enumerate(parts):
             geometry = part_table["geometry"]
             header = geometry["headers"]
             rows = []
-            for line in code_rows:
+            for line in assigned_rows[table_index]:
                 values = []
                 for field in geometry["fields"]:
                     if field == "part_name":
@@ -1538,6 +1751,8 @@ def update_drawing_pdf(con: sqlite3.Connection, code: str, file_id: int, revisio
                     else:
                         values.append(clean(line.get(field, "")))
                 rows.append(values)
+            geometry["source_items"] = [clean(line.get("item")) for line in assigned_rows[table_index]
+                                        if clean(line.get("item"))]
             page = document[part_table["page"]]
             x0, y0, x1, y1 = geometry["bbox"]
             page.add_redact_annot(module.Rect(x0, y0, x1, y1), fill=(1, 1, 1))
@@ -1547,30 +1762,43 @@ def update_drawing_pdf(con: sqlite3.Connection, code: str, file_id: int, revisio
             page = document[history_table["page"]]
             rows = [[clean(value) for value in row] for row in history_table["rows"]]
             header_index = geometry["header_index"]
-            description = (history_description or pending_bom_changes(con, code)["summary"])
-            description = description.replace("→", "->").replace("←", "<-")
             description_column = next((index for index, field in enumerate(geometry["fields"])
                                        if field == "description"), None)
+            original_heights = geometry.get("row_heights") or [
+                (geometry["bbox"][3] - geometry["bbox"][1]) / max(geometry.get("row_count", 1), 1)
+            ] * max(geometry.get("row_count", 1), 1)
+            history_row_height = original_heights[0] if header_index == len(rows) - 1 else original_heights[-1]
+            description = history_description or pending_bom_changes(con, code)["summary"]
             if description_column is not None:
-                y0, y1 = geometry["bbox"][1], geometry["bbox"][3]
-                row_height = min((y1 - y0) / max(geometry.get("row_count", 1), 1),
-                                 (y1 - y0) / (len(rows) + 1))
-                font_size = min(float(geometry.get("font_size", 9)), 10, max(0, row_height - 2) * 0.5)
                 bounds = geometry["x_bounds"]
-                max_chars = max(1, int((bounds[description_column + 1] - bounds[description_column] - 4) /
-                                       max(font_size * 0.52, 1)))
-                if len(description) > max_chars:
-                    description = description[:max(0, max_chars - 3)].rstrip() + "..."
+                description = _fit_history_summary(
+                    description, bounds[description_column + 1] - bounds[description_column],
+                    float(geometry.get("font_size", 9)), history_row_height)
             new_row = []
             for field in geometry["fields"]:
                 new_row.append({"zone": "ALL", "sheet": "1", "revision": revision,
                                 "description": description,
                                 "date": datetime.now().strftime("%d/%m/%Y"),
-                                "approved": approved_by}.get(field, ""))
+                                "approved": approved_by or "TG"}.get(field, ""))
             insert_at = 0 if header_index == len(rows) - 1 else len(rows)
             rows.insert(insert_at, new_row)
-            history_table["rows"] = rows
             x0, y0, x1, y1 = geometry["bbox"]
+            if insert_at == 0:
+                y0 -= history_row_height
+                if y0 < page.rect.y0:
+                    raise ValueError("There is no room above the Revision History table for another row.")
+                geometry["row_heights"] = [history_row_height, *original_heights]
+                old_bounds = geometry.get("row_bounds", [y0 + history_row_height])
+                geometry["row_bounds"] = [y0, *old_bounds]
+            else:
+                y1 += history_row_height
+                if y1 > page.rect.y1:
+                    raise ValueError("There is no room below the Revision History table for another row.")
+                geometry["row_heights"] = [*original_heights, history_row_height]
+                geometry["row_bounds"] = [*geometry.get("row_bounds", []), y1]
+            geometry["bbox"] = (x0, y0, x1, y1)
+            geometry["row_count"] = len(rows)
+            history_table["rows"] = rows
             page.add_redact_annot(module.Rect(x0, y0, x1, y1), fill=(1, 1, 1))
         warnings = []
         title_replacements = []
@@ -1601,8 +1829,13 @@ def update_drawing_pdf(con: sqlite3.Connection, code: str, file_id: int, revisio
         pending = pending_bom_changes(con, code)
         changed_items = {clean(change["item"]) for change in pending["changes"]} if highlight_changed else set()
         for part_table in parts:
-            _draw_pdf_table(document[part_table["page"]], part_table["geometry"],
-                            part_table["rows"], part_table["title"], changed_items)
+            try:
+                _draw_pdf_table(document[part_table["page"]], part_table["geometry"],
+                                part_table["rows"], part_table["title"], changed_items)
+            except ValueError as exc:
+                items = part_table["geometry"].get("source_items", [])
+                item_range = f"items {items[0]}–{items[-1]}" if items else "unassigned items"
+                raise ValueError(f"Parts table on page {part_table['page'] + 1} ({item_range}) overflowed: {exc}") from exc
         for history_table in history:
             _draw_pdf_table(document[history_table["page"]], history_table["geometry"],
                             history_table["rows"])
@@ -1615,10 +1848,14 @@ def update_drawing_pdf(con: sqlite3.Connection, code: str, file_id: int, revisio
             after_pix = result_doc[0].get_pixmap(matrix=module.Matrix(1, 1), alpha=False).tobytes("png")
         finally:
             result_doc.close()
-        metadata = [{"page": table["page"], "geometry": {**table["geometry"], "title": table["title"]},
-                     "revhist": next(({"geometry": item["geometry"], "rows": item["rows"]} for item in history
-                                      if item["page"] == table["page"]), {})}
-                    for table in parts]
+        metadata = []
+        for page_index in sorted({table["page"] for table in parts}):
+            page_tables = [{**table["geometry"], "title": table["title"]}
+                           for table in parts if table["page"] == page_index]
+            revision_history = next(({"geometry": item["geometry"], "rows": item["rows"]} for item in history
+                                     if item["page"] == page_index), {})
+            metadata.append({"page": page_index, "geometry": {**page_tables[0], "tables": page_tables},
+                             "revhist": revision_history})
         return {"pdf": updated, "before_png": base64.b64encode(before_pix).decode("ascii"),
                 "after_png": base64.b64encode(after_pix).decode("ascii"),
                 "metadata": metadata, "warnings": warnings}
@@ -1633,6 +1870,33 @@ def _api_json(handler: BaseHTTPRequestHandler, obj, status=200) -> None:
     handler.send_header("Content-Length", str(len(payload)))
     handler.end_headers()
     handler.wfile.write(payload)
+
+
+def _allowed_request_hosts(server) -> set[str]:
+    bind_address = str(server.server_address[0]).lower().split("%", 1)[0].strip("[]")
+    allowed = {"127.0.0.1", "localhost", "::1"}
+    if bind_address not in {"127.0.0.1", "localhost", "::1"}:
+        allowed.add(bind_address)
+        for hostname in {socket.gethostname(), socket.getfqdn()}:
+            if hostname:
+                allowed.add(hostname.lower())
+            try:
+                for info in socket.getaddrinfo(hostname, None):
+                    allowed.add(info[4][0].lower().split("%", 1)[0])
+            except OSError:
+                pass
+    return allowed
+
+
+def _allowed_authority(authority: str, allowed: set[str], port: int) -> bool:
+    if not authority:
+        return False
+    try:
+        parsed = urlparse(f"//{authority}")
+        return not parsed.username and not parsed.password and parsed.hostname is not None and \
+            parsed.hostname.lower().split("%", 1)[0] in allowed and parsed.port == port
+    except ValueError:
+        return False
 
 
 HTML = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -1699,7 +1963,7 @@ async function duplicateAssembly(code){const next=prompt('New assembly code');if
 async function resolveFlag(id){const note=prompt('Resolution note')||'';await api('flag/'+id+'/resolve',json('POST',{note}));assemblyDetail(currentAssembly)}
 async function uploadFile(code,droppedFile){const file=droppedFile||$('#file-upload').files[0];if(!file)return;const fd=new FormData();fd.append('file',file);fd.append('assembly_code',code);fd.append('kind',$('#file-kind').value);await fetch('/api/files',{method:'POST',headers:{'X-PB-App':'1'},body:fd});assemblyDetail(code)}
 function revisionAfter(value){value=String(value||'').toUpperCase();if(/^\d+$/.test(value))return String(Number(value)+1);if(!/^[A-Z]+$/.test(value))return'A';let n=0;for(const c of value)n=n*26+c.charCodeAt(0)-64;n++;let result='';while(n){n--;result=String.fromCharCode(65+n%26)+result;n=Math.floor(n/26)}return result}
-async function startDrawingUpdate(code){const d=await api('assembly/'+encodeURIComponent(code)),drawings=d.files.filter(f=>f.kind.toUpperCase()==='DRAWING');if(!drawings.length)throw Error('Attach a DRAWING PDF first.');const fileId=drawings.length===1?drawings[0].id:Number(prompt('Drawing file ID:\\n'+drawings.map(f=>`${f.id}: ${f.filename}`).join('\\n'),drawings[0].id));if(!fileId)return;const revision=prompt('New drawing / BOM revision',revisionAfter(d.assembly.revision));if(revision===null)return;const summary=prompt('Revision History description',d.pending_changes?.summary||'Drawing update');if(summary===null)return;const approved=prompt('Approved initials (optional)','')||'',highlight=prompt('Highlight changed lines in red? (Y/N)','N')||'N';const args={code,file_id:fileId,revision,history_description:summary,approved_by:approved,highlight_changed:highlight.toUpperCase()==='Y'};try{await previewDrawingUpdate(args)}catch(e){if(e.message.includes('No lined Item/Qty table')||e.message.includes('manual table mapping')){await manualDrawingSetup(args)}else throw e}}
+async function startDrawingUpdate(code){const d=await api('assembly/'+encodeURIComponent(code)),drawings=d.files.filter(f=>f.kind.toUpperCase()==='DRAWING');if(!drawings.length)throw Error('Attach a DRAWING PDF first.');const fileId=drawings.length===1?drawings[0].id:Number(prompt('Drawing file ID:\\n'+drawings.map(f=>`${f.id}: ${f.filename}`).join('\\n'),drawings[0].id));if(!fileId)return;const revision=prompt('New drawing / BOM revision',revisionAfter(d.assembly.revision));if(revision===null)return;const summary=prompt('Revision History description',d.pending_changes?.summary||'Drawing update');if(summary===null)return;const approved=prompt('Approver initials',localStorage.getItem('ab-approved-by')||'TG')||'',highlight=prompt('Highlight changed lines in red? (Y/N)','N')||'N';const args={code,file_id:fileId,revision,history_description:summary,approved_by:approved,highlight_changed:highlight.toUpperCase()==='Y'};try{await previewDrawingUpdate(args)}catch(e){if(e.message.includes('No lined Item/Qty table')||e.message.includes('manual table mapping')){await manualDrawingSetup(args)}else throw e}}
 async function previewDrawingUpdate(args){const d=await api('drawings/preview',json('POST',args));window.dwgPreviewToken=d.token;$('#app').innerHTML=`<h2>Drawing update preview · Rev ${esc(d.revision)}</h2>${d.warnings.map(w=>`<div class="alert">${esc(w)}</div>`).join('')}<div class="split"><div><h3>Before</h3><img style="max-width:100%;border:1px solid var(--edge)" src="data:image/png;base64,${d.before_png}"></div><div><h3>After</h3><img style="max-width:100%;border:1px solid var(--edge)" src="data:image/png;base64,${d.after_png}"></div></div><div class="toolbar"><button data-action="confirm-dwg" data-token="${esc(d.token)}">Confirm and save new DRAWING revision</button><button onclick="assemblyDetail(currentAssembly)">Cancel</button></div>`}
 async function manualDrawingSetup(args){window.manualDwgArgs=args;$('#app').innerHTML=`<h2>Manual drawing table mapping</h2><p>Drag a rectangle around the parts table. Detected vertical and horizontal vector lines are used for the column and row boundaries.</p><label>Page (zero-based) <input id="manual-page" class="field sm" type="number" min="0" value="0" onchange="loadManualDrawingPage()"></label><div class="card"><canvas id="manual-dwg-canvas" style="max-width:100%;height:auto;border:1px solid var(--edge);touch-action:none"></canvas></div><div id="manual-column-mapping" class="grid"></div><div class="toolbar"><button onclick="previewManualDrawing()">Preview table update</button><button onclick="assemblyDetail(currentAssembly)">Cancel</button></div>`;await loadManualDrawingPage()}
 async function loadManualDrawingPage(){const pageIndex=Number($('#manual-page').value||0),d=await api('drawing/'+window.manualDwgArgs.file_id+'/page?page='+pageIndex);window.manualDwgPageData=d;window.manualDwgPage=d.page;window.manualDwgRect=null;window.manualDwgBounds=[];$('#manual-page').max=d.page_count-1;const target=$('#manual-dwg-canvas');target.width=Math.round(d.width);target.height=Math.round(d.height);const ctx=target.getContext('2d'),image=new Image();image.src='data:image/png;base64,'+d.image;await new Promise(resolve=>image.onload=resolve);ctx.drawImage(image,0,0,target.width,target.height);let start=null;target.onpointerdown=event=>{const rect=target.getBoundingClientRect();start={x:(event.clientX-rect.left)*target.width/rect.width,y:(event.clientY-rect.top)*target.height/rect.height};target.setPointerCapture(event.pointerId)};target.onpointerup=event=>{if(!start)return;const rect=target.getBoundingClientRect(),end={x:(event.clientX-rect.left)*target.width/rect.width,y:(event.clientY-rect.top)*target.height/rect.height},selection=[Math.min(start.x,end.x),Math.min(start.y,end.y),Math.max(start.x,end.x),Math.max(start.y,end.y)];ctx.drawImage(image,0,0,target.width,target.height);ctx.strokeStyle='red';ctx.lineWidth=3;ctx.strokeRect(selection[0],selection[1],selection[2]-selection[0],selection[3]-selection[1]);start=null;window.manualDwgRect=selection;setupManualColumns()}}
@@ -1728,13 +1992,22 @@ async function commitPrices(){await api('prices/commit',json('POST',{preview_id:
 async function previewPF(){const d=await api('partsfinder/preview',json('POST',{path:$('#pfpath').value}));pricePreview=d.preview_id;$('#pfpreview').innerHTML=`<p>${d.matched} matched prices found.</p><button onclick="commitPrices()">Import matched prices</button>`}
 async function flushAll(){if(prompt('Type FLUSH to delete all Assembly Builder data')==='FLUSH'){await api('flush',json('POST',{confirm:'FLUSH'}));location.reload()}}
 async function undo(id){await api('edits/'+id+'/undo',json('POST',{}));dataView()}
-function start(){render().catch(error)}start();
+function start(){document.querySelector('main').style.margin='0 auto';const originalAssemblyDetail=assemblyDetail,originalPreview=previewDrawingUpdate,originalManual=manualDrawingSetup;assemblyDetail=async code=>{tab='ASSEMBLIES';nav();return originalAssemblyDetail(code)};previewDrawingUpdate=async args=>{tab='ASSEMBLIES';nav();args.approved_by=args.approved_by||localStorage.getItem('ab-approved-by')||'TG';localStorage.setItem('ab-approved-by',args.approved_by);window.dwgPreviewArgs=args;await originalPreview(args);const confirm=document.querySelector('[data-action="confirm-dwg"]');if(confirm){const form=document.createElement('section');form.className='card';form.innerHTML=`<label>Revision History summary<textarea id="dwg-summary">${esc(args.history_description||'')}</textarea></label><label>Approver initials <input id="dwg-approved" class="field" value="${esc(args.approved_by)}"></label><button data-action="refresh-dwg-preview">Update preview</button>`;confirm.parentElement.before(form)}};manualDrawingSetup=async args=>{tab='ASSEMBLIES';nav();return originalManual(args)};document.addEventListener('click',event=>{if(event.target.closest('[data-action="refresh-dwg-preview"]')){const args={...window.dwgPreviewArgs,history_description:$('#dwg-summary').value,approved_by:$('#dwg-approved').value||'TG'};localStorage.setItem('ab-approved-by',args.approved_by);previewDrawingUpdate(args).catch(error)}});render().catch(error)}start();
 </script></body></html>"""
 
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        allowed = _allowed_request_hosts(self.server)
+        if not _allowed_authority(self.headers.get("Host", ""), allowed, int(self.server.server_address[1])):
+            _api_json(self, {"error": "Host is not allowed"}, 403)
+            return False
+        return True
 
     def send_bytes(self, payload: bytes, filename: str, content_type: str) -> None:
         self.send_response(200)
@@ -1754,9 +2027,17 @@ class Handler(BaseHTTPRequestHandler):
             _api_json(self, {"error": "unsupported Content-Type"}, 403)
             return False
         origin = self.headers.get("Origin")
-        if origin and urlparse(origin).netloc.casefold() != self.headers.get("Host", "").casefold():
-            _api_json(self, {"error": "Origin does not match this host"}, 403)
-            return False
+        if origin:
+            parsed_origin = urlparse(origin)
+            allowed = _allowed_request_hosts(self.server)
+            try:
+                valid_origin = parsed_origin.scheme in ("http", "https") and \
+                    _allowed_authority(parsed_origin.netloc, allowed, int(self.server.server_address[1]))
+            except (ValueError, TypeError):
+                valid_origin = False
+            if not valid_origin:
+                _api_json(self, {"error": "Origin is not allowed"}, 403)
+                return False
         if self.headers.get("X-PB-App") != "1":
             _api_json(self, {"error": "missing X-PB-App header"}, 403)
             return False

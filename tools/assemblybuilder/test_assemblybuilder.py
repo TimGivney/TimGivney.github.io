@@ -113,6 +113,7 @@ class AssemblyBuilderTests(unittest.TestCase):
         ws.append(["ASM-B", "1", 3, "PB-100", "Pin used in assembly B", "Steel", "BUILD", ""])
         ws.append(["ASM-A", "2", 4, "HARDWARE", 'M6 bolt “25 mm”', "Steel", "PACK-IN", ""])
         ws.append(["ASM-B", "2", 5, "----", 'M6   bolt ″25 mm″', "Steel", "PACK-IN", ""])
+        ws.append(["ASM-A", "3", 1, "-", "M6 locknut", "Steel", "PACK-IN", ""])
         ws = wb.create_sheet("Parts")
         ws.append(["Part Number", "G-Number", "Description", "Material", "Classification", "Supplier Type",
                    "Supplier", "Suggested Code", "Unit Cost", "Currency", "Cost Date", "HS Code", "Weight kg",
@@ -121,6 +122,8 @@ class AssemblyBuilderTests(unittest.TestCase):
                    "Synthetic supplier", "PIN-100", 12.5, "AUD", "2026-01-01", "", 0.2, ""])
         ws.append(["HARDWARE", "", 'M6 bolt “25 mm”', "Steel", "Hardware", "OEM",
                    "Synthetic supplier", "M6-25", 0.1, "AUD", "2026-01-01", "", 0.01, ""])
+        ws.append(["-", "", "M6 locknut", "Steel", "Hardware", "OEM",
+                   "Synthetic supplier", "LOCK-M6", 0.1, "AUD", "2026-01-01", "", 0.01, ""])
         ws = wb.create_sheet("Flags")
         ws.append(["Assembly Code", "Item", "Issue"])
         ws.append(["ASM-A", "9", "Synthetic imported flag"])
@@ -128,7 +131,7 @@ class AssemblyBuilderTests(unittest.TestCase):
         wb.save(path)
 
         preview = ab.preview_import(path, self.con)
-        self.assertEqual(preview["counts"], {"assemblies": 2, "parts": 2, "prices": 2, "lines": 4, "flags": 1})
+        self.assertEqual(preview["counts"], {"assemblies": 2, "parts": 3, "prices": 3, "lines": 5, "flags": 1})
         ab.commit_import(preview["preview_id"], ["ASM-A", "ASM-B"], self.con)
 
         lines = {row["assembly_code"]: row["description"] for row in self.con.execute(
@@ -149,6 +152,20 @@ class AssemblyBuilderTests(unittest.TestCase):
                          second["parts"])
         self.assertTrue(all(not row["added"] and not row["removed"] and not row["changed"]
                             for row in second["assemblies"]))
+        export_path = Path(self.temp.name) / "roundtrip.xlsx"
+        export_path.write_bytes(ab.workbook_export(self.con))
+        exported = ab.parse_import(export_path)
+        self.assertIn("-", {line["part_number_raw"] for line in exported["bom"]["ASM-A"]})
+        roundtrip = ab.preview_import(export_path, self.con)
+        self.assertEqual(roundtrip["counts"], {"assemblies": 2, "parts": 0, "prices": 0, "lines": 0, "flags": 0})
+        self.assertEqual(ab.safe_cell("----"), "----")
+
+    def test_price_exists_ignores_quote_source(self):
+        ab.insert_part_cost(self.con, "PB-QUOTE", 12.5, "AUD", "Supplier", 1, "2025-09-01", "Workbook")
+        self.con.commit()
+        imported = {"part_key": "PB-QUOTE", "unit_cost": 12.5, "currency": "aud", "supplier": "Supplier",
+                    "moq": 99, "date": "01/09/2025", "source": "PartsFinder", "note": "other source"}
+        self.assertTrue(ab.price_exists(self.con, imported))
 
     def test_hardware_overage_rounds_up(self):
         self.assertEqual(ab.hardware_qty(5, "HW:M8", overage_pct=10), 6)
@@ -279,6 +296,9 @@ class AssemblyBuilderTests(unittest.TestCase):
     def test_safe_cell_and_drawing_table_exports(self):
         for text in ("=1+1", "+cmd", "-cmd", "@cmd", "\tformula", "\rformula"):
             self.assertEqual(ab.safe_cell(text), "'" + text)
+        self.assertEqual(ab.safe_cell("-"), "-")
+        self.assertEqual(ab.safe_cell("----"), "----")
+        self.assertEqual(ab._value(["'=1+1"], {"part number": 0}, "part number"), "=1+1")
         self.assertEqual(ab.safe_cell(12.5), 12.5)
         self.add_assembly("ASM-SAFE", [{"key": "PB-SAFE", "part": "=2+2", "item": "1", "qty": 1,
                                         "description": "+SUM(1,1)"}])
@@ -393,8 +413,8 @@ class AssemblyBuilderTests(unittest.TestCase):
         self.add_assembly("ASM-CHILD", [{"key": "PB-1", "part": "PB-1", "item": "1", "qty": 1}])
         self.add_assembly("ASM-PARENT", [{"key": "ASM-CHILD", "part": "ASM-CHILD", "item": "1", "qty": 2}])
         for code in ("ASM-CHILD", "ASM-PARENT"):
-            self.con.execute("INSERT INTO files(assembly_code,kind,revision) VALUES(?,?,?)",
-                             (code, "Drawing", "A"))
+            self.con.execute("INSERT INTO files(assembly_code,kind,revision,sha256) VALUES(?,?,?,?)",
+                             (code, "Drawing", "A", f"{code}-sha"))
         self.con.commit()
         headers = {"Content-Type": "application/json", "X-PB-App": "1"}
         with self.http_server() as base:
@@ -410,12 +430,41 @@ class AssemblyBuilderTests(unittest.TestCase):
             "SELECT * FROM issues WHERE ref='ORDER-1'")}
         self.assertEqual(set(issued), {"ASM-CHILD", "ASM-PARENT"})
         self.assertEqual(issued["ASM-PARENT"]["recipient"], "China")
+        self.assertIsNotNone(issued["ASM-PARENT"]["drawing_file_id"])
+        self.assertEqual(issued["ASM-PARENT"]["drawing_sha256"], "ASM-PARENT-sha")
         parent_row = next(row for row in ab.dashboard_rows(self.con) if row["code"] == "ASM-PARENT")
         self.assertFalse(parent_row["resend_needed"])
         self.con.execute("UPDATE bom_lines SET qty=3 WHERE assembly_code='ASM-PARENT'")
         self.con.commit()
         parent_row = next(row for row in ab.dashboard_rows(self.con) if row["code"] == "ASM-PARENT")
         self.assertTrue(parent_row["resend_needed"])
+        self.con.execute("UPDATE bom_lines SET qty=2 WHERE assembly_code='ASM-PARENT'")
+        self.con.execute("UPDATE files SET sha256='changed-sha' WHERE assembly_code='ASM-PARENT'")
+        self.con.commit()
+        parent_row = next(row for row in ab.dashboard_rows(self.con) if row["code"] == "ASM-PARENT")
+        self.assertTrue(parent_row["resend_needed"])
+
+    def test_issue_hash_tracks_part_master_description(self):
+        self.con.execute("INSERT INTO assemblies(code,name,type,revision) VALUES('ASM-HASH','Hash','ASSEMBLY','A')")
+        self.con.execute("INSERT INTO parts(key,part_number,description,g_number,material) "
+                         "VALUES('PB-HASH','PB-HASH','Original master','G-1','Steel')")
+        self.con.execute("INSERT INTO bom_lines(assembly_code,item,qty,part_key,description,material,section) "
+                         "VALUES('ASM-HASH','1',2,'PB-HASH','Line description','Steel','BUILD')")
+        self.con.commit()
+        ab.record_issues(self.con, {"ASM-HASH": 1}, "HASH-1", "China")
+        row = next(row for row in ab.dashboard_rows(self.con) if row["code"] == "ASM-HASH")
+        self.assertFalse(row["resend_needed"])
+        self.con.execute("UPDATE parts SET description='Updated master' WHERE key='PB-HASH'")
+        self.con.commit()
+        row = next(row for row in ab.dashboard_rows(self.con) if row["code"] == "ASM-HASH")
+        self.assertTrue(row["resend_needed"])
+
+    def test_issue_with_empty_revision_does_not_need_resend(self):
+        self.con.execute("INSERT INTO assemblies(code,name,type,revision) VALUES('ASM-NOREV','No rev','ASSEMBLY',NULL)")
+        self.con.commit()
+        ab.record_issues(self.con, {"ASM-NOREV": 1}, "NOREV-1", "China")
+        row = next(row for row in ab.dashboard_rows(self.con) if row["code"] == "ASM-NOREV")
+        self.assertFalse(row["resend_needed"])
 
     def test_fusion_comparison_is_read_only(self):
         self.add_assembly("ASM-FUSION", [{"key": "PB-1", "part": "PB-1", "item": "1", "qty": 2,
@@ -427,10 +476,10 @@ class AssemblyBuilderTests(unittest.TestCase):
                   self.con.execute("SELECT COUNT(*) FROM parts").fetchone()[0],
                   self.con.execute("SELECT COUNT(*) FROM edits").fetchone()[0],
                   self.con.execute("SELECT COUNT(*) FROM part_costs").fetchone()[0])
-        csv_data = b"Item,Qty,Part Number,Description,Material\n1,3,PB-1,Changed description,Steel\n2,1,PB-2,Extra part,Aluminium\n"
+        csv_data = b"Item,Qty,Part Number,Description,Material\n1,3,PB-2,Changed description,Aluminium\n2,1,PB-2,Extra part,Aluminium\n"
         differences = ab.fusion_compare(self.con, "ASM-FUSION", "fusion.csv", csv_data)
         kinds = {row["type"] for row in differences}
-        self.assertTrue({"quantity", "description", "added"} <= kinds)
+        self.assertTrue({"quantity", "description", "part_number", "material", "added"} <= kinds)
         after = (ab.assembly_snapshot(self.con, "ASM-FUSION"),
                  self.con.execute("SELECT COUNT(*) FROM parts").fetchone()[0],
                  self.con.execute("SELECT COUNT(*) FROM edits").fetchone()[0],
@@ -443,6 +492,12 @@ class AssemblyBuilderTests(unittest.TestCase):
                                            {"Content-Type": "application/json"})
         self.assertEqual(status, 403)
         self.assertIn("X-PB-App", json.loads(content)["error"])
+
+    def test_get_rejects_untrusted_host_header(self):
+        with self.http_server() as base:
+            status, content = self.request(base, "GET", "/", headers={"Host": "evil.example"})
+        self.assertEqual(status, 403)
+        self.assertIn("Host is not allowed", json.loads(content)["error"])
 
     def test_undo_create_refuses_to_delete_a_reused_price_id(self):
         self.con.execute("INSERT INTO parts(key,part_number) VALUES('PB-PRICE','PB-PRICE')")
@@ -550,6 +605,9 @@ class AssemblyBuilderTests(unittest.TestCase):
             probe.close()
         self.assertEqual(len(detected_parts), 1, detected_parts)
         self.assertEqual(len(detected_history), 1, detected_history)
+        self.assertEqual(detected_parts[0]["geometry"]["x_bounds"], [40.0, 90.0, 140.0, 230.0, 420.0])
+        self.assertEqual(detected_parts[0]["geometry"]["row_bounds"], [70.0, 90.0, 110.0, 130.0])
+        self.assertEqual(detected_parts[0]["geometry"]["alignments"], [0, 0, 0, 0])
 
         self.add_assembly("ASM-PDF", [{"key": "PB-1", "part": "PB-1", "item": "1", "qty": 5,
                                        "description": "Updated description"}])
@@ -572,7 +630,8 @@ class AssemblyBuilderTests(unittest.TestCase):
             draft_metadata = ab.DWG_PREVIEWS[preview["token"]]["metadata"]
             self.assertTrue(draft_metadata[0]["revhist"])
             self.assertEqual(draft_metadata[0]["revhist"]["rows"][1][3], "Initial release")
-            self.assertEqual(draft_metadata[0]["revhist"]["rows"][2][3], "Qty 2->5; descript...")
+            self.assertEqual(draft_metadata[0]["revhist"]["rows"][2][3], "Qty 2->5; DESC changed")
+            self.assertEqual(draft_metadata[0]["revhist"]["rows"][2][5], "TG")
             self.assertTrue(any("Qty 2->5" in value for row in draft_metadata[0]["revhist"]["rows"]
                                 for value in row))
             status, content = self.request(base, "POST", "/api/drawings/confirm",
@@ -587,14 +646,18 @@ class AssemblyBuilderTests(unittest.TestCase):
         self.assertEqual(table_metadata["header_rows"], 1)
         self.assertEqual(json.loads(table_metadata["columns_json"])["fields"],
                          ["item", "qty", "part_number", "description"])
-        self.assertIn("Qty 2->5; descript...", table_metadata["revhist_json"])
+        self.assertIn("Qty 2->5; DESC changed", table_metadata["revhist_json"])
         updated = pymupdf.open(ab.DATA / saved["stored_path"])
         try:
             page = updated[0]
             parts_text = page.get_text(clip=pymupdf.Rect(40, 70, 420, 130))
-            history_text = page.get_text(clip=pymupdf.Rect(40, 180, 440, 220))
+            history_text = page.get_text(clip=pymupdf.Rect(40, 180, 440, 245))
             title_text = page.get_text(clip=pymupdf.Rect(300, 500, 450, 540))
             all_text = page.get_text()
+            spans = [span for block in page.get_text("dict")["blocks"] for line in block.get("lines", [])
+                     for span in line.get("spans", [])]
+            old_font = next(span["size"] for span in spans if "Initial release" in span["text"])
+            new_font = next(span["size"] for span in spans if "Qty 2->5" in span["text"])
         finally:
             updated.close()
         self.assertIn("5", parts_text)
@@ -602,8 +665,63 @@ class AssemblyBuilderTests(unittest.TestCase):
         self.assertNotIn("Old description", parts_text)
         self.assertIn("Updated description", parts_text)
         self.assertIn("Qty 2->5", history_text or all_text, draft_metadata)
+        self.assertAlmostEqual(old_font, new_font, places=1)
         self.assertIn("B", history_text or all_text)
         self.assertIn("B", title_text)
+
+    def test_pdf_split_parts_tables_keep_items_in_their_original_tables(self):
+        try:
+            import pymupdf
+        except ImportError:
+            self.skipTest("PyMuPDF unavailable")
+        document = pymupdf.open()
+        page = document.new_page(width=600, height=600)
+
+        def draw_table(top, items):
+            xs, ys = [40, 90, 140, 230, 420], [top, top + 20, top + 40, top + 60]
+            for x in xs:
+                page.draw_line((x, ys[0]), (x, ys[-1]), color=(0, 0, 0), width=0.6)
+            for y in ys:
+                page.draw_line((xs[0], y), (xs[-1], y), color=(0, 0, 0), width=0.6)
+            rows = [["Item", "Qty", "Part Number", "Description"],
+                    *[[item, str(int(item)), f"PB-{item}", f"Part {item}"] for item in items]]
+            for row_index, row in enumerate(rows):
+                for column, value in enumerate(row):
+                    page.insert_textbox(pymupdf.Rect(xs[column] + 2, ys[row_index] + 2,
+                                                      xs[column + 1] - 2, ys[row_index + 1] - 2),
+                                        value, fontsize=7, fontname="helv")
+
+        draw_table(70, ["1", "2"])
+        draw_table(180, ["3", "4"])
+        pdf_data = document.tobytes()
+        document.close()
+        self.add_assembly("ASM-SPLIT", [
+            {"key": f"PB-{item}", "part": f"PB-{item}", "item": item, "qty": index + 1,
+             "description": f"New part {item}"}
+            for index, item in enumerate(("1", "2", "2.1", "3", "4"))
+        ])
+        folder = ab.FILES / "ASM-SPLIT"
+        folder.mkdir(parents=True)
+        source = folder / "split.pdf"
+        source.write_bytes(pdf_data)
+        cursor = self.con.execute("INSERT INTO files(assembly_code,kind,filename,stored_path,revision) "
+                                  "VALUES('ASM-SPLIT','Drawing','split REV A.pdf',?,'A')",
+                                  (str(source.relative_to(ab.DATA)),))
+        self.con.commit()
+        result = ab.update_drawing_pdf(self.con, "ASM-SPLIT", cursor.lastrowid, "B")
+        tables = result["metadata"][0]["geometry"]["tables"]
+        self.assertEqual([table["source_items"] for table in tables], [["1", "2", "2.1"], ["3", "4"]])
+        updated = pymupdf.open(stream=result["pdf"], filetype="pdf")
+        try:
+            first_table = updated[0].get_text(clip=pymupdf.Rect(40, 70, 420, 130))
+            second_table = updated[0].get_text(clip=pymupdf.Rect(40, 180, 420, 240))
+        finally:
+            updated.close()
+        self.assertIn("2.1", first_table)
+        self.assertNotIn("2.1", second_table)
+        self.assertIn("1", first_table)
+        self.assertIn("3", second_table)
+        self.assertNotIn("1", second_table)
 
 
 if __name__ == "__main__":
