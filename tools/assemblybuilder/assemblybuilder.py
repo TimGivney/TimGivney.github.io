@@ -1462,8 +1462,9 @@ def _find_drawing_tables(document):
                     geometry = _table_geometry(page, table, rows, row_index)
                     item_column = fields.index("item")
                     geometry["source_items"] = [
-                        clean(data[item_column]) for data in rows[row_index + 1:]
-                        if item_column < len(data) and clean(data[item_column])]
+                        clean(data[item_column]) for index, data in enumerate(rows) if index != row_index and
+                        item_column < len(data) and
+                        re.fullmatch(r"\d+(?:\.\d+)*[A-Za-z]?", clean(data[item_column]))]
                     parts.append({"page": page_index, "geometry": geometry,
                                   "title": title if "parts list" in title.lower() else ""})
                     break
@@ -1764,7 +1765,9 @@ def update_drawing_pdf(con: sqlite3.Connection, code: str, file_id: int, revisio
             page = document[part_table["page"]]
             x0, y0, x1, y1 = geometry["bbox"]
             page.add_redact_annot(module.Rect(x0, y0, x1, y1), fill=(1, 1, 1))
-            part_table["rows"] = [header, *rows]
+            header_index = geometry.get("header_index", 0)
+            part_table["rows"] = [*rows, header] if header_index == len(geometry.get("row_heights", [])) - 1 \
+                else [header, *rows]
         for history_table in history:
             geometry = history_table["geometry"]
             page = document[history_table["page"]]
