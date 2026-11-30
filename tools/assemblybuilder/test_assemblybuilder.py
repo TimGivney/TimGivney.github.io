@@ -1437,6 +1437,29 @@ class AssemblyBuilderTests(unittest.TestCase):
         unchanged = ab.preview_master_workbook(path, self.con)
         self.assertEqual(unchanged["changes"], [])
 
+    def test_master_workbook_settings_export_uses_global_values(self):
+        self.con.execute("INSERT OR REPLACE INTO cost_settings(key,value) VALUES('duty_pct','7')")
+        self.con.execute("""INSERT INTO destination_overrides(destination,key,value) VALUES('AU','duty_pct','1')
+                            ON CONFLICT(destination,key) DO UPDATE SET value=excluded.value""")
+        self.con.execute("INSERT INTO parts(key,part_number,exw_cny,weight_kg) VALUES('P-DEST','P-DEST',100,0)")
+        self.con.commit()
+        costs_before = {destination: ab.evaluate_cost_product(self.con, "P-DEST", "part", destination)["landed_usd"]
+                        for destination in ("US", "EU")}
+
+        path = Path(self.temp.name) / "settings-global.xlsx"
+        path.write_bytes(ab.master_workbook_export(self.con))
+        workbook = openpyxl.load_workbook(path, data_only=True)
+        setting = next(row[1].value for row in workbook["Settings"].iter_rows(min_row=2)
+                       if row[0].value == "duty_pct")
+        self.assertEqual(setting, 7)
+        workbook.close()
+
+        preview = ab.preview_master_workbook(path, self.con)
+        ab.commit_master_workbook(preview["preview_id"], self.con)
+        costs_after = {destination: ab.evaluate_cost_product(self.con, "P-DEST", "part", destination)["landed_usd"]
+                       for destination in ("US", "EU")}
+        self.assertEqual(costs_after, costs_before)
+
 
 if __name__ == "__main__":
     unittest.main()

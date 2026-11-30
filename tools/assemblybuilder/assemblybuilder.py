@@ -2021,7 +2021,11 @@ def master_workbook_export(con: sqlite3.Connection) -> bytes:
             sheet.column_dimensions[letter].width = width
         return sheet
 
-    settings_rows = [[key, cost_settings(con).get(key), key.replace("_", " ").capitalize()]
+    global_settings = dict(COST_SETTINGS_DEFAULTS)
+    global_settings.update({row["key"]: row["value"] for row in con.execute("SELECT key,value FROM cost_settings")})
+    global_settings = {key: number(value, value) if key != "approver_initials" else clean(value)
+                       for key, value in global_settings.items()}
+    settings_rows = [[key, global_settings.get(key), key.replace("_", " ").capitalize()]
                      for key in sorted(COST_SETTINGS_DEFAULTS)]
     add_sheet("Settings", ["Key", "Value", "Description"], settings_rows)
     add_sheet("FX", ["Currency", "USD per 1 unit"],
