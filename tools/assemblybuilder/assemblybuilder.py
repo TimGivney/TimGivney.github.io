@@ -2032,7 +2032,7 @@ def master_workbook_export(con: sqlite3.Connection) -> bytes:
                   "SELECT destination,key,value FROM destination_overrides ORDER BY destination,key")])
 
     part_headers = [
-        "Part Number", "G-Number", "Description", "Material", "Classification", "Supplier Type",
+        "Part Key", "Part Number", "G-Number", "Description", "Material", "Classification", "Supplier Type",
         "Supplier", "Suggested Code", "Unit Cost", "Currency", "Cost Date", "HS Code", "Weight kg", "Notes",
         "EXW CNY", "Tool CNY", "Tool USD override", "Tool per-unit override USD", "MOQ", "Labour hrs",
         "Markup override CNY", "EXW override USD", "Freight override USD", "Packaging USD", "Duty exempt (Y/N)",
@@ -2054,7 +2054,7 @@ def master_workbook_export(con: sqlite3.Connection) -> bytes:
         used_in = con.execute("SELECT COUNT(DISTINCT assembly_code) FROM bom_lines WHERE part_key=?",
                               (record["key"],)).fetchone()[0]
         part_rows.append([
-            record.get("part_number") or record["key"], record.get("g_number"), record.get("description"),
+            record["key"], record.get("part_number") or record["key"], record.get("g_number"), record.get("description"),
             record.get("material"), record.get("classification"), record.get("supplier_type"),
             record.get("supplier"), record.get("suggested_code"), cost["unit_cost"] if cost else None,
             cost["currency"] if cost else None, cost["date"] if cost else None, record.get("hs_code"),
@@ -2074,8 +2074,8 @@ def master_workbook_export(con: sqlite3.Connection) -> bytes:
     validation = DataValidation(type="list", formula1='"Y,N"', allow_blank=True)
     parts_sheet.add_data_validation(validation)
     if part_rows:
-        validation.add(f"Y2:Y{len(part_rows) + 1}")
         validation.add(f"Z2:Z{len(part_rows) + 1}")
+        validation.add(f"AA2:AA{len(part_rows) + 1}")
 
     assembly_headers = [
         "Code", "Name", "Type", "Revision", "Drawing Ref", "Notes", "HS Code", "Weight kg", "EXW CNY",
@@ -2226,7 +2226,7 @@ def parse_master_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
     try:
         headers, rows = table("Parts")
         part_aliases = {
-            "part_number": ("part number",), "g_number": ("g-number", "g number"),
+        "part_number": ("part number",), "g_number": ("g-number", "g number"),
             "description": ("description",), "material": ("material",),
             "classification": ("classification",), "supplier_type": ("supplier type",),
             "supplier": ("supplier",), "suggested_code": ("suggested code",),
@@ -2250,9 +2250,10 @@ def parse_master_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
         for row in rows:
             part_number = clean(value(row, headers, "part number"))
             g_number = clean(value(row, headers, "g-number", "g number")).upper()
-            if not part_number and not g_number:
+            part_key_value = clean(value(row, headers, "part key"))
+            if not part_number and not g_number and not part_key_value:
                 continue
-            key = g_number or part_key(part_number, clean(value(row, headers, "description")))
+            key = part_key_value or g_number or part_key(part_number, clean(value(row, headers, "description")))
             unit_cost = number(value(row, headers, "unit cost"))
             part = {
                 "key": key, "part_number": part_number, "g_number": g_number,

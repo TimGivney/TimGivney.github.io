@@ -1411,6 +1411,32 @@ class AssemblyBuilderTests(unittest.TestCase):
         ab.commit_master_workbook(changed["preview_id"], self.con)
         self.assertEqual(self.con.execute("SELECT exw_cny FROM parts WHERE key='G-1'").fetchone()[0], 125)
 
+    def test_master_workbook_preserves_explicit_part_key_distinct_from_g_number(self):
+        key = "PB123|X"
+        self.con.execute("""INSERT INTO parts(key,part_number,g_number,description,exw_cny)
+                            VALUES(?,?,?,?,?)""", (key, "PB123", "G1C01-0001-XX", "Synthetic keyed part", 10))
+        self.con.commit()
+        path = Path(self.temp.name) / "explicit-key.xlsx"
+        path.write_bytes(ab.master_workbook_export(self.con))
+
+        workbook = openpyxl.load_workbook(path)
+        sheet = workbook["Parts"]
+        headers = {clean: cell.column for cell in sheet[1]
+                   if (clean := ab.clean(cell.value))}
+        self.assertEqual(sheet.cell(1, 1).value, "Part Key")
+        row_number = next(row[0].row for row in sheet.iter_rows(min_row=2)
+                          if row[headers["Part Key"] - 1].value == key)
+        sheet.cell(row_number, headers["EXW CNY"]).value = 20
+        workbook.save(path)
+
+        preview = ab.preview_master_workbook(path, self.con)
+        ab.commit_master_workbook(preview["preview_id"], self.con)
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM parts WHERE g_number='G1C01-0001-XX'").fetchone()[0],
+                         1)
+        self.assertEqual(self.con.execute("SELECT exw_cny FROM parts WHERE key=?", (key,)).fetchone()[0], 20)
+        unchanged = ab.preview_master_workbook(path, self.con)
+        self.assertEqual(unchanged["changes"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
