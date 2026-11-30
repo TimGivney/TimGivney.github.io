@@ -665,6 +665,25 @@ class AssemblyBuilderTests(unittest.TestCase):
             "SELECT local_supply FROM parts WHERE key='G-SYN-LOCAL'").fetchone()[0]
         self.assertEqual(local_supply, 1)
 
+    def test_cost_header_skips_part_number_title_row(self):
+        workbook = openpyxl.Workbook()
+        master = workbook.active
+        master.title = "Master"
+        master.append(["Part Number price list"])
+        master.append(["Part Number", "Drawing Number", "Cost/Unit EXW China CNY"])
+        master.append(["G-SYN-HEADER", "PB-SYN-HEADER", 27])
+        path = Path(self.temp.name) / "cost-title-row.xlsx"
+        workbook.save(path)
+
+        preview = ab.preview_cost_workbook(path, self.con)
+        ab.commit_cost_workbook(preview["preview_id"], self.con)
+        exw_cny = self.con.execute(
+            "SELECT exw_cny FROM parts WHERE key='G-SYN-HEADER'").fetchone()[0]
+        false_header = self.con.execute(
+            "SELECT COUNT(*) FROM parts WHERE g_number='PART NUMBER'").fetchone()[0]
+        self.assertEqual(exw_cny, 27)
+        self.assertEqual(false_header, 0)
+
     def test_catalogue_pdf_extracts_native_product_image_idempotently(self):
         try:
             import pymupdf

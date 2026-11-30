@@ -1050,7 +1050,7 @@ def _cost_sheet_header(sheet, required: tuple[str, ...], max_rows: int = 20):
             min_row=1, max_row=min(sheet.max_row, max_rows), values_only=True), 1):
         headers = _cost_header_map(row)
         joined = " ".join(headers)
-        if all(term in joined for term in required):
+        if all(term in headers if term == "part number" else term in joined for term in required):
             return row_index, headers
     return None, {}
 
