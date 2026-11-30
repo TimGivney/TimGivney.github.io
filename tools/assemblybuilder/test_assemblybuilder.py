@@ -906,7 +906,7 @@ class AssemblyBuilderTests(unittest.TestCase):
         with self.http_server() as base:
             for rate in (0.1, 0.2):
                 status, _ = self.request(base, "POST", "/api/fx", {"currency": "CNY", "rate_to_aud": rate},
-                                         {"Content-Type": "application/json"})
+                                         {"Content-Type": "application/json", "X-PB-App": "1"})
                 self.assertEqual(status, 200)
                 query = urlencode({"order": json.dumps({"ASM-FX": 1}), "destination": "AU"})
                 status, content = self.request(base, "GET", "/api/costing/order?" + query)
