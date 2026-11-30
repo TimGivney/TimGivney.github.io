@@ -834,6 +834,14 @@ def evaluate_cost_product(con: sqlite3.Connection, code: str, scope: str = "part
         assembly_reference_aud = float(product["reference_landed_usd"]) / usd_per_aud \
             if usd_per_aud else None
         margin_cost_aud = assembly_reference_aud
+    reference_margin_active = (
+        scope == "assembly" and product.get("reference_landed_usd") is not None and
+        not override_choices.get("Total landed", False)
+    ) or (scope == "kit" and product.get("reference_landed_usd") is not None)
+    if unpriced:
+        landed_aud = None
+        if not reference_margin_active:
+            margin_cost_aud = None
 
     def sell_price(price, cost_aud=None):
         cost_aud = landed_aud if cost_aud is None else cost_aud

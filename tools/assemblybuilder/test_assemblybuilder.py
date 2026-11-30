@@ -358,6 +358,26 @@ class AssemblyBuilderTests(unittest.TestCase):
         self.assertAlmostEqual(dashboard["bom_rollup_usd"], bom["landed_usd"])
         self.assertAlmostEqual(dashboard["your_figure_usd"], 25)
 
+    def test_unpriced_kit_does_not_report_partial_landed_or_margins(self):
+        self.con.execute("""INSERT INTO parts(key,part_number,description,exw_cny,weight_kg)
+                            VALUES('P-PRICED','P-PRICED','Priced child',10,0)""")
+        self.con.execute("""INSERT INTO parts(key,part_number,description)
+                            VALUES('P-UNPRICED','P-UNPRICED','Unpriced child')""")
+        self.con.execute("""INSERT INTO assemblies(code,name,type,web_rrp_aud)
+                            VALUES('KIT-PARTIAL','Partial kit','KIT',100)""")
+        self.con.execute("""INSERT INTO bom_lines(assembly_code,item,qty,part_key) VALUES
+                            ('KIT-PARTIAL','1',1,'P-PRICED'),('KIT-PARTIAL','2',1,'P-UNPRICED')""")
+        self.con.commit()
+
+        result = ab.evaluate_cost_product(self.con, "KIT-PARTIAL", "kit")
+        self.assertTrue(result["unpriced"])
+        self.assertIsNone(result["landed_aud"])
+        for key in ("web", "sheet_web", "tier1", "tier2"):
+            self.assertIsNone(result[key]["margin_pct"])
+            self.assertFalse(result[key]["below_target"])
+        rows = ab.cost_dashboard_rows(self.con, "kit", "AU", below_target=True)
+        self.assertNotIn("KIT-PARTIAL", {row["code"] for row in rows})
+
     def test_assembly_reference_landed_and_margin_toggle_to_calculated(self):
         self.con.execute("""INSERT INTO assemblies
             (code,name,type,exw_cny,weight_kg,reference_landed_usd,web_rrp_aud)
