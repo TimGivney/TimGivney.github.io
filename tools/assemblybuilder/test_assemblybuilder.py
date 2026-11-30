@@ -624,7 +624,9 @@ class AssemblyBuilderTests(unittest.TestCase):
                                    FROM parts WHERE key='G-SYN-002'""").fetchone()
         self.assertEqual(tuple(part), (0.75, 42, 150, 99))
         self.assertEqual((second["counts"]["parts"], second["counts"]["kits"],
-                          second["counts"]["assemblies"]), (0, 0, 0))
+                          second["counts"]["assemblies"]), (1, 0, 0))
+        third = ab.preview_cost_workbook(sparse_path, self.con)
+        self.assertEqual(third["counts"]["changed"], 0)
 
     def test_catalogue_pdf_extracts_native_product_image_idempotently(self):
         try:

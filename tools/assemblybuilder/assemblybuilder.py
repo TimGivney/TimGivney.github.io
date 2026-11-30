@@ -1146,7 +1146,7 @@ def parse_cost_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
         tool_unit_col = headers.get("armortise per moq usd") or headers.get("amortise per moq usd")
         moq_col = headers.get("moq")
         markup_cny_col = headers.get("45% mark up")
-        exw_col = col("exw china", "cny")
+        exw_col = col("exw china", "cny") or col("exw", "cny")
         exw_usd_col = headers.get("cost/unit exw china usd") or headers.get("cost unit exw china usd")
         labour_col = col("labour china", "hours")
         packaging_col = col("packaging", "usd")
