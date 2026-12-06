@@ -1307,6 +1307,34 @@ class AssemblyBuilderTests(unittest.TestCase):
             "SELECT part_key FROM bom_lines WHERE assembly_code='ASM-CAD-REGISTER'").fetchone()[0],
             "G-REGISTERED")
 
+    def test_imported_subassembly_code_is_not_rewritten_as_unique_pb_alias(self):
+        self.con.execute("""INSERT INTO parts(key,part_number,g_number,description)
+                            VALUES('REGISTERED-SUB1','SUB-1','G-REGISTERED-SUB1','Registered part alias')""")
+        self.con.commit()
+        workbook = openpyxl.Workbook()
+        assemblies = workbook.active
+        assemblies.title = "Assemblies"
+        assemblies.append(["Code", "Name", "Type", "Revision", "Drawing Ref", "Notes"])
+        assemblies.append(["TOP-1", "Top assembly", "ASSEMBLY", "A", "", ""])
+        assemblies.append(["SUB-1", "Subassembly", "ASSEMBLY", "A", "", ""])
+        bom = workbook.create_sheet("BOM")
+        bom.append(["Assembly Code", "Item", "Qty", "Part Number", "Description"])
+        bom.append(["TOP-1", "1", 2, "SUB-1", "Subassembly"])
+        bom.append(["SUB-1", "1", 3, "PBX", "Child part"])
+        path = Path(self.temp.name) / "subassembly-pb-alias.xlsx"
+        workbook.save(path)
+
+        preview = ab.preview_import(path, self.con)
+        parsed = ab.PREVIEWS[preview["preview_id"]]["parsed"]
+        self.assertEqual(parsed["bom"]["TOP-1"][0]["part_key"], "SUB-1")
+        self.assertNotIn("SUB-1", {row["key"] for row in preview["parts"]})
+        result = ab.commit_import(preview["preview_id"], None, self.con)
+        self.assertIn("SUB-1", result["assemblies"])
+        self.assertEqual(self.con.execute(
+            "SELECT part_key FROM bom_lines WHERE assembly_code='TOP-1'").fetchone()[0], "SUB-1")
+        self.assertEqual([(line["part_key"], line["qty"]) for line in ab.explode_bom(self.con, "TOP-1")],
+                         [("PBX", 6)])
+
     def test_cost_duplicate_keeps_real_drawing_number_from_nonwinning_row(self):
         self.con.execute("""INSERT INTO parts(key,part_number,g_number)
                             VALUES('PB303','HW-LE-M10-ZP','HW-LE-M10-ZP')""")

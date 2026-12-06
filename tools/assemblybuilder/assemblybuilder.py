@@ -2005,9 +2005,14 @@ def _line_match(line: dict) -> str:
 def preview_import(path: str | Path, con: sqlite3.Connection, mode: str = "workbook",
                    assembly_code: str = "") -> dict:
     parsed = parse_import(path, mode, assembly_code)
-    for lines in parsed["bom"].values():
+    imported_assembly_codes = set(parsed["assemblies"]) | set(parsed["bom"])
+    original_part_keys = {}
+    for code, lines in parsed["bom"].items():
+        original_part_keys[code] = []
         for line in lines:
-            line["part_key"] = _resolve_import_part_key(con, line, line["part_key"])
+            original_part_keys[code].append(line["part_key"])
+            line["part_key"] = _resolve_import_part_key(
+                con, line, line["part_key"], imported_assembly_codes)
     parsed["prices"] = [price for price in parsed["prices"] if not price_exists(con, price)]
     parsed["flags"] = [flag for flag in parsed["flags"] if not con.execute(
         "SELECT 1 FROM flags WHERE assembly_code=? AND item=? AND issue=?",
@@ -2040,6 +2045,8 @@ def preview_import(path: str | Path, con: sqlite3.Connection, mode: str = "workb
     incoming_parts = {part["key"]: part for part in parsed["parts"]}
     for lines in parsed["bom"].values():
         for line in lines:
+            if clean(line["part_key"]).upper() in imported_assembly_codes:
+                continue
             incoming_parts.setdefault(line["part_key"], {"key": line["part_key"],
                 "part_number": line["part_number_raw"], "description": line["description"],
                 "material": line["material"]})
@@ -2065,7 +2072,8 @@ def preview_import(path: str | Path, con: sqlite3.Connection, mode: str = "workb
                          "lines": sum(len(item["added"]) + len(item["removed"]) + len(item["changed"])
                                       for item in diffs),
                          "flags": len(parsed["flags"])}}
-    PREVIEWS[preview_id] = {"path": str(path), "parsed": parsed, "result": result, "mode": mode}
+    PREVIEWS[preview_id] = {"path": str(path), "parsed": parsed, "result": result, "mode": mode,
+                            "original_part_keys": original_part_keys}
     return result
 
 
@@ -2104,8 +2112,12 @@ def upsert_part(con: sqlite3.Connection, part: dict) -> None:
                                             "weight_kg", "suggested_code", "notes")) + (now(),))
 
 
-def _resolve_import_part_key(con: sqlite3.Connection, line: dict, key: str) -> str:
+def _resolve_import_part_key(con: sqlite3.Connection, line: dict, key: str,
+                             imported_assembly_codes=()) -> str:
     key = clean(key)
+    assembly_codes = {clean(code).upper(): clean(code) for code in imported_assembly_codes if clean(code)}
+    if key and key.upper() in assembly_codes:
+        return assembly_codes[key.upper()]
     if not key or con.execute("SELECT 1 FROM assemblies WHERE upper(trim(code))=?",
                               (key.upper(),)).fetchone():
         return key
@@ -2147,6 +2159,9 @@ def commit_import(preview_id: str, selected: list[str] | None, con: sqlite3.Conn
     if selected_set is not None:
         codes &= selected_set
     selected_set = codes if selected_set is None else selected_set
+    imported_assembly_codes = {clean(code).upper(): clean(code)
+                               for code in set(parsed["assemblies"]) | set(parsed["bom"])}
+    original_part_keys = pending.get("original_part_keys", {})
     raw_path = None
     source = Path(pending["path"])
     if source.exists() and not source.name.startswith(".preview_"):
@@ -2171,10 +2186,20 @@ def commit_import(preview_id: str, selected: list[str] | None, con: sqlite3.Conn
         elif not con.execute("SELECT 1 FROM assemblies WHERE code=?", (code,)).fetchone():
             con.execute("INSERT INTO assemblies(code,name,type) VALUES(?,?,'ASSEMBLY')", (code, code))
         if code in parsed["bom"]:
-            for line in parsed["bom"][code]:
+            for index, line in enumerate(parsed["bom"][code]):
+                source_keys = original_part_keys.get(code, [])
+                original_key = clean(source_keys[index]) if index < len(source_keys) else clean(line["part_key"])
+                imported_code = imported_assembly_codes.get(original_key.upper())
+                if imported_code:
+                    line["part_key"] = imported_code
+                    continue
                 key = line["part_key"]
-                if key in (set(parsed["assemblies"]) | set(parsed["bom"])) or \
-                        con.execute("SELECT 1 FROM assemblies WHERE code=?", (key,)).fetchone():
+                if key and clean(key).upper() in imported_assembly_codes:
+                    continue
+                existing_assembly = con.execute(
+                    "SELECT code FROM assemblies WHERE upper(trim(code))=?", (clean(key).upper(),)).fetchone()
+                if existing_assembly:
+                    line["part_key"] = existing_assembly["code"]
                     continue
                 line["part_key"] = upsert_bom_part(con, code, line, key)
             con.execute("DELETE FROM bom_lines WHERE assembly_code=?", (code,))
