@@ -1058,13 +1058,18 @@ def _register_header_indices(row) -> dict[str, int] | None:
     return None
 
 
+REGISTER_NON_PB_VALUES = {"HARDWARE", "PB TBA", "TBA", "TBC", "N/A", "NONE", "-"}
 
-REGISTER_NON_PB_VALUES = {"HARDWARE", "PB TBA", "TBA", "TBC", "N/A", "-"}
+
+def _not_a_real_pb(value) -> bool:
+    candidate = clean(value)
+    return not candidate or candidate.upper() in REGISTER_NON_PB_VALUES or \
+        re.fullmatch(r"[-_\s]+", candidate) is not None
 
 
 def _register_real_pb(value, g_number: str) -> str:
     candidate = clean(value)
-    if not candidate or candidate.upper() in REGISTER_NON_PB_VALUES or candidate.upper() == g_number.upper():
+    if _not_a_real_pb(candidate) or candidate.upper() == g_number.upper():
         return ""
     return candidate
 
@@ -1294,7 +1299,7 @@ def _cost_part_key(part_number: str, drawing_number: str, description: str,
 def _cost_real_pb(drawing_number: str, g_number: str) -> str:
     pb_number = clean(drawing_number).upper()
     g_number = clean(g_number).upper()
-    if not pb_number or pb_number in REGISTER_NON_PB_VALUES or pb_number == g_number:
+    if _not_a_real_pb(pb_number) or pb_number == g_number:
         return ""
     if g_number == "G20C26-0001-SS1" and pb_number == "B-720-8MGT-15-G":
         return ""

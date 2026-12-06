@@ -1270,6 +1270,14 @@ class AssemblyBuilderTests(unittest.TestCase):
         self.assertEqual(self.con.execute("SELECT part_number FROM parts WHERE key='PB303'").fetchone()[0],
                          "PB303")
 
+    def test_register_and_cost_import_reject_placeholder_drawing_numbers(self):
+        for value in ("----", "_", "--", "NONE", "-_-_", "- _", "HARDWARE", "PB TBA", "TBA", "TBC", "N/A", "-"):
+            with self.subTest(value=value):
+                self.assertEqual(ab._register_real_pb(value, "G-1"), "")
+                self.assertEqual(ab._cost_real_pb(value, "G-1"), "")
+        self.assertEqual(ab._register_real_pb("PB-123", "G-1"), "PB-123")
+        self.assertEqual(ab._cost_real_pb("PB-123", "G-1"), "PB-123")
+
     def test_register_upload_preview_and_commit_use_auto_detected_flow(self):
         workbook = openpyxl.Workbook()
         sheet = workbook.active
