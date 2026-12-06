@@ -2037,6 +2037,8 @@ def preview_import(path: str | Path, con: sqlite3.Connection, mode: str = "workb
                 changes["qty"] = [old.get("qty"), new.get("qty")]
             if old.get("description") != new.get("description"):
                 changes["description"] = [old.get("description"), new.get("description")]
+            if old.get("part_key") != new.get("part_key"):
+                changes["part_key"] = [old.get("part_key"), new.get("part_key")]
             if changes:
                 changed.append({"key": key, "changes": changes})
         diffs.append({"code": code, "name": incoming.get("name") or code, "new_assembly": current is None,

@@ -1387,6 +1387,30 @@ class AssemblyBuilderTests(unittest.TestCase):
         self.assertEqual([line["part_key"] for line in parsed_lines], ["HW:HEX BOLT", "HW:FLAT WASHER"])
         self.assertNotIn("HARDWARE-ALIAS", {line["part_key"] for line in parsed_lines})
 
+    def test_preview_reports_bom_key_relinked_to_same_import_subassembly(self):
+        self.con.execute("""INSERT INTO parts(key,part_number,g_number,description)
+                            VALUES('REGISTERED-SUB1','SUB-1','G-SUB-1','Subassembly alias')""")
+        self.con.execute("INSERT INTO assemblies(code,name,type) VALUES('TOP-RELINK','Top','ASSEMBLY')")
+        self.con.execute("""INSERT INTO bom_lines(assembly_code,item,qty,part_key,part_number_raw,description)
+                            VALUES('TOP-RELINK','1',2,'REGISTERED-SUB1','SUB-1','Subassembly')""")
+        self.con.commit()
+        workbook = openpyxl.Workbook()
+        assemblies = workbook.active
+        assemblies.title = "Assemblies"
+        assemblies.append(["Code", "Name", "Type", "Revision", "Drawing Ref", "Notes"])
+        assemblies.append(["TOP-RELINK", "Top", "ASSEMBLY", "A", "", ""])
+        assemblies.append(["SUB-1", "Subassembly", "ASSEMBLY", "A", "", ""])
+        bom = workbook.create_sheet("BOM")
+        bom.append(["Assembly Code", "Item", "Qty", "Part Number", "Description"])
+        bom.append(["TOP-RELINK", "1", 2, "SUB-1", "Subassembly"])
+        bom.append(["SUB-1", "1", 3, "PBX", "Child part"])
+        path = Path(self.temp.name) / "preview-subassembly-relink.xlsx"
+        workbook.save(path)
+
+        preview = ab.preview_import(path, self.con)
+        top = next(row for row in preview["assemblies"] if row["code"] == "TOP-RELINK")
+        self.assertEqual(top["changed"][0]["changes"]["part_key"], ["REGISTERED-SUB1", "SUB-1"])
+
     def test_cost_duplicate_keeps_real_drawing_number_from_nonwinning_row(self):
         self.con.execute("""INSERT INTO parts(key,part_number,g_number)
                             VALUES('PB303','HW-LE-M10-ZP','HW-LE-M10-ZP')""")
