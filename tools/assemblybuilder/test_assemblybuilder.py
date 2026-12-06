@@ -1366,6 +1366,27 @@ class AssemblyBuilderTests(unittest.TestCase):
         self.assertEqual([(line["part_key"], line["qty"]) for line in ab.explode_bom(self.con, "TOP-1")],
                          [("PBX", 6)])
 
+    def test_placeholder_hardware_pb_does_not_alias_distinct_import_lines(self):
+        self.con.execute("""INSERT INTO parts(key,part_number,description)
+                            VALUES('HARDWARE-ALIAS','HARDWARE','Existing placeholder alias')""")
+        self.con.commit()
+        workbook = openpyxl.Workbook()
+        assemblies = workbook.active
+        assemblies.title = "Assemblies"
+        assemblies.append(["Code", "Name", "Type", "Revision"])
+        assemblies.append(["ASM-HARDWARE", "Hardware assembly", "ASSEMBLY", "A"])
+        bom = workbook.create_sheet("BOM")
+        bom.append(["Assembly Code", "Item", "Qty", "Part Number", "Description"])
+        bom.append(["ASM-HARDWARE", "1", 1, "HARDWARE", "Hex bolt"])
+        bom.append(["ASM-HARDWARE", "2", 1, "HARDWARE", "Flat washer"])
+        path = Path(self.temp.name) / "placeholder-hardware-pb.xlsx"
+        workbook.save(path)
+
+        preview = ab.preview_import(path, self.con)
+        parsed_lines = ab.PREVIEWS[preview["preview_id"]]["parsed"]["bom"]["ASM-HARDWARE"]
+        self.assertEqual([line["part_key"] for line in parsed_lines], ["HW:HEX BOLT", "HW:FLAT WASHER"])
+        self.assertNotIn("HARDWARE-ALIAS", {line["part_key"] for line in parsed_lines})
+
     def test_cost_duplicate_keeps_real_drawing_number_from_nonwinning_row(self):
         self.con.execute("""INSERT INTO parts(key,part_number,g_number)
                             VALUES('PB303','HW-LE-M10-ZP','HW-LE-M10-ZP')""")

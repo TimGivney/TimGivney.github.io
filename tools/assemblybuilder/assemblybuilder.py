@@ -2128,7 +2128,7 @@ def _resolve_import_part_key(con: sqlite3.Connection, line: dict, key: str,
     if existing:
         return existing["key"]
     raw_pb = clean(line.get("part_number_raw"))
-    if raw_pb:
+    if raw_pb and not _not_a_real_pb(raw_pb):
         matches = con.execute("SELECT key FROM parts WHERE upper(trim(part_number))=? ORDER BY key",
                               (raw_pb.upper(),)).fetchall()
         if len(matches) == 1:
