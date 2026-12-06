@@ -1337,6 +1337,7 @@ class AssemblyBuilderTests(unittest.TestCase):
         workbook.save(path)
         boundary = "----AssemblyBuilderRegisterTest"
         content = path.read_bytes()
+        raw_before = set(ab.RAW.glob("*")) if ab.RAW.exists() else set()
         body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"mode\"\r\n\r\nworkbook\r\n"
                 f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"register.xlsx\"\r\n"
                 "Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\r\n\r\n").encode() \
@@ -1349,12 +1350,18 @@ class AssemblyBuilderTests(unittest.TestCase):
                 preview = json.loads(response.read())
             self.assertEqual(preview["mode"], "part_register")
             self.assertEqual(preview["counts"]["new_parts"], 1)
+            preview_source = Path(ab.PREVIEWS[preview["preview_id"]]["path"])
             status, response = self.request(
                 base, "POST", "/api/import/commit", {"preview_id": preview["preview_id"]},
                 {"Content-Type": "application/json", "X-PB-App": "1"})
         committed = json.loads(response)
         self.assertEqual(status, 200)
         self.assertEqual(committed["counts"]["new_parts"], 1)
+        archived = ab.DATA / committed["raw_path"]
+        self.assertTrue(archived.is_file())
+        self.assertIn("register.xlsx", archived.name)
+        self.assertFalse(preview_source.exists())
+        self.assertEqual(len(set(ab.RAW.glob("*")) - raw_before), 1)
         self.assertEqual(self.con.execute("SELECT part_number FROM parts WHERE key='G-HTTP'").fetchone()[0],
                          "PB-HTTP")
 

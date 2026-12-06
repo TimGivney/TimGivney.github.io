@@ -2212,9 +2212,13 @@ def commit_register_workbook(preview_id: str, con: sqlite3.Connection) -> dict:
         raise ValueError("Register workbook preview has expired; upload the file again.")
     plan = _register_plan(con, pending["parsed"])
     source = Path(pending["path"])
-    if source.is_file() and not source.name.startswith(".preview_"):
+    raw_path = None
+    if source.is_file():
         RAW.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, RAW / f"{datetime.now():%Y%m%d-%H%M%S}_{Path(source).name}")
+        filename = Path(pending.get("filename") or source.name).name
+        target = RAW / f"{datetime.now():%Y%m%d-%H%M%S}_{filename}"
+        shutil.copy2(source, target)
+        raw_path = str(target.relative_to(DATA))
     con.execute("SAVEPOINT part_register_import")
     try:
         for part in plan["new_parts"]:
@@ -2246,7 +2250,7 @@ def commit_register_workbook(preview_id: str, con: sqlite3.Connection) -> dict:
         con.execute("RELEASE SAVEPOINT part_register_import")
         raise
     PREVIEWS.pop(preview_id, None)
-    return {"ok": True, "counts": plan["counts"]}
+    return {"ok": True, "counts": plan["counts"], "raw_path": raw_path}
 
 
 def parse_price_file(path: str | Path) -> dict:
