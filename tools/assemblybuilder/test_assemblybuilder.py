@@ -1261,6 +1261,37 @@ class AssemblyBuilderTests(unittest.TestCase):
             "SELECT g_number FROM parts WHERE key='G-KEY-FILL'").fetchone()[0], "G-KEY-FILL")
         self.assertEqual(ab.preview_register_workbook(path, self.con)["counts"]["g_filled"], 0)
 
+    def test_register_assembly_codes_do_not_fill_part_g_numbers_by_pb_match(self):
+        self.con.executemany("""INSERT INTO parts(key,part_number,g_number)
+                                VALUES(?,?, '')""", [
+            ("PB-ASM", "PB-ASM"),
+            ("PB-KIT", "PB-KIT"),
+        ])
+        self.con.commit()
+        workbook = openpyxl.Workbook()
+        sheet = workbook.active
+        sheet.title = "Master"
+        sheet.append(["PartsBender\nPart Number", "PartsBender 3D\nDrawing #/ Ref",
+                      "PartsBender Description", "Classification"])
+        sheet.append(["ASM-REGISTER", "PB-ASM", "Synthetic assembly", ""])
+        sheet.append(["KIT-REGISTER", "PB-KIT", "Synthetic kit", ""])
+        path = Path(self.temp.name) / "register-assembly-codes.xlsx"
+        workbook.save(path)
+
+        preview = ab.preview_register_workbook(path, self.con)
+        self.assertEqual(preview["counts"]["g_filled"], 0)
+        self.assertEqual(preview["counts"]["new_kits_assemblies"], 2)
+        ab.commit_register_workbook(preview["preview_id"], self.con)
+
+        self.assertEqual(self.con.execute(
+            "SELECT g_number FROM parts WHERE key='PB-ASM'").fetchone()[0], "")
+        self.assertEqual(self.con.execute(
+            "SELECT g_number FROM parts WHERE key='PB-KIT'").fetchone()[0], "")
+        self.assertEqual(self.con.execute(
+            "SELECT type FROM assemblies WHERE code='ASM-REGISTER'").fetchone()[0], "ASSEMBLY")
+        self.assertEqual(self.con.execute(
+            "SELECT type FROM assemblies WHERE code='KIT-REGISTER'").fetchone()[0], "KIT")
+
     def test_bom_and_cad_import_link_unique_register_pb_without_merging_ambiguous_matches(self):
         self.con.executemany("""INSERT INTO parts(key,part_number,g_number)
             VALUES(?,?,?)""", [

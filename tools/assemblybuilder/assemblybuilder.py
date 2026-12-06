@@ -1223,7 +1223,9 @@ def _register_plan(con: sqlite3.Connection, parsed: dict) -> dict:
             if existing_pb:
                 target_key = existing_pb["key"]
                 mapped_gs = parsed["pb_to_g"].get(pb_number.upper(), [])
-                if len(mapped_gs) == 1:
+                if g_number.startswith(("KIT-", "ASM-")):
+                    action = "assembly_not_in_app" if drawing_assembly_missing else "new_kit_or_assembly"
+                elif len(mapped_gs) == 1:
                     changes = {"g_number": g_number}
                     plan["updates"].append({"key": target_key, "fields": changes})
                     plan["g_filled"].append({"g_number": g_number, "part_key": target_key,
