@@ -1035,6 +1035,196 @@ def parse_import(path: str | Path, mode: str = "workbook", assembly_code: str = 
     return parsed
 
 
+def _register_header_map(row) -> dict[str, int]:
+    return {re.sub(r"\s+", " ", clean(value)).strip().lower(): index
+            for index, value in enumerate(row) if value not in (None, "")}
+
+
+def _register_header_indices(row) -> dict[str, int] | None:
+    headers = _register_header_map(row)
+    g_number = headers.get("partsbender part number")
+    pb_number = next((index for name, index in headers.items()
+                      if name.startswith("partsbender 3d drawing")), None)
+    if g_number is None or pb_number is None:
+        return None
+    description = next((index for name, index in headers.items()
+                        if name.startswith("partsbender description")), None)
+    classification = headers.get("classification")
+    return {"g_number": g_number, "part_number": pb_number,
+            "description": description, "classification": classification}
+
+
+REGISTER_NON_PB_VALUES = {"HARDWARE", "PB TBA", "TBA", "TBC", "N/A", "-"}
+
+
+def _register_real_pb(value, g_number: str) -> str:
+    candidate = clean(value)
+    if not candidate or candidate.upper() in REGISTER_NON_PB_VALUES or candidate.upper() == g_number.upper():
+        return ""
+    return candidate
+
+
+def parse_register_workbook(path: str | Path) -> dict:
+    workbook = openpyxl.load_workbook(path, data_only=True, read_only=True)
+    try:
+        selected = None
+        for sheet in workbook.worksheets:
+            header = next(sheet.iter_rows(min_row=1, max_row=1, values_only=True), ())
+            indices = _register_header_indices(header)
+            if indices:
+                selected = (sheet, indices)
+                break
+        if selected is None:
+            raise ValueError("Register workbook has no PartsBender Part Number / PartsBender 3D Drawing header.")
+        sheet, indices = selected
+
+        def value(row, index):
+            return row[index] if index is not None and index < len(row) else None
+
+        grouped: dict[str, list[dict]] = {}
+        for row_number, row in enumerate(sheet.iter_rows(min_row=2, values_only=True), 2):
+            g_number = clean(value(row, indices["g_number"])).upper()
+            if not g_number:
+                continue
+            drawing = clean(value(row, indices["part_number"]))
+            grouped.setdefault(g_number, []).append({
+                "g_number": g_number, "part_number": _register_real_pb(drawing, g_number),
+                "description": clean(value(row, indices["description"])),
+                "classification": clean(value(row, indices["classification"])),
+                "source_row": row_number,
+            })
+
+        parts, pb_to_g = [], defaultdict(set)
+        for g_number, rows in grouped.items():
+            real_pbs, seen_pbs = [], set()
+            for row in rows:
+                pb_number = row["part_number"]
+                if pb_number and pb_number.upper() not in seen_pbs:
+                    real_pbs.append(pb_number)
+                    seen_pbs.add(pb_number.upper())
+            for pb_number in real_pbs:
+                pb_to_g[pb_number.upper()].add(g_number)
+            chosen_pb = real_pbs[0] if real_pbs else ""
+            parts.append({
+                "g_number": g_number, "part_number": chosen_pb,
+                "description": next((row["description"] for row in rows if row["description"]), ""),
+                "classification": next((row["classification"] for row in rows if row["classification"]), ""),
+                "source_rows": [row["source_row"] for row in rows],
+                "real_pbs": real_pbs,
+            })
+        return {"parts": parts, "pb_to_g": {pb: sorted(g_numbers) for pb, g_numbers in pb_to_g.items()}}
+    finally:
+        workbook.close()
+
+
+def _register_part_by_g(con: sqlite3.Connection, g_number: str):
+    return con.execute("""SELECT * FROM parts WHERE upper(g_number)=? OR upper(key)=?
+        ORDER BY CASE WHEN upper(key)=? THEN 0 WHEN upper(g_number)=? THEN 1 ELSE 2 END,key LIMIT 1""",
+                       (g_number, g_number, g_number, g_number)).fetchone()
+
+
+def _register_part_by_pb(con: sqlite3.Connection, pb_number: str):
+    return con.execute("""SELECT * FROM parts WHERE COALESCE(trim(g_number),'')=''
+        AND (upper(key)=? OR upper(part_number)=?)
+        ORDER BY CASE WHEN upper(key)=? THEN 0 ELSE 1 END,key LIMIT 1""",
+                       (pb_number, pb_number, pb_number)).fetchone()
+
+
+def _register_plan(con: sqlite3.Connection, parsed: dict) -> dict:
+    plan = {"new_parts": [], "new_assemblies": [], "updates": [], "g_filled": [],
+            "pb_filled": [], "flags": [], "rows": []}
+    flag_keys = set()
+
+    def add_flag(part_key_value: str, issue: str, source_rows: list[int], g_number: str):
+        item = clean(part_key_value) or g_number
+        signature = (item.upper(), issue)
+        exists = con.execute("""SELECT 1 FROM flags WHERE assembly_code='' AND upper(item)=upper(?)
+            AND issue=? LIMIT 1""", (item, issue)).fetchone()
+        if signature in flag_keys or exists:
+            return
+        flag_keys.add(signature)
+        plan["flags"].append({"assembly_code": "", "item": item, "issue": issue,
+                              "g_number": g_number, "source_rows": source_rows})
+
+    for part in parsed["parts"]:
+        g_number = part["g_number"]
+        pb_number = part["part_number"]
+        target_key = g_number
+        action = "unchanged"
+        changes = {}
+        existing = _register_part_by_g(con, g_number)
+        if existing:
+            target_key = existing["key"]
+            app_pb = clean(existing["part_number"])
+            own_g = clean(existing["g_number"]) or g_number
+            if pb_number:
+                if not app_pb or app_pb.upper() == own_g.upper():
+                    if app_pb.upper() != pb_number.upper():
+                        changes["part_number"] = pb_number
+                        plan["pb_filled"].append({"g_number": g_number, "part_key": target_key,
+                                                  "old": app_pb, "new": pb_number,
+                                                  "source_rows": part["source_rows"]})
+                elif app_pb.upper() != pb_number.upper():
+                    add_flag(target_key, f"Register PB {pb_number} differs from app PB {app_pb}",
+                             part["source_rows"], g_number)
+            for field in ("description", "classification"):
+                incoming = clean(part.get(field))
+                if incoming and not clean(existing[field]):
+                    changes[field] = incoming
+            if changes:
+                plan["updates"].append({"key": target_key, "fields": changes})
+                action = "updated"
+        else:
+            existing_pb = _register_part_by_pb(con, pb_number) if pb_number else None
+            if existing_pb:
+                target_key = existing_pb["key"]
+                mapped_gs = parsed["pb_to_g"].get(pb_number.upper(), [])
+                if len(mapped_gs) == 1:
+                    changes = {"g_number": g_number}
+                    plan["updates"].append({"key": target_key, "fields": changes})
+                    plan["g_filled"].append({"g_number": g_number, "part_key": target_key,
+                                             "old": clean(existing_pb["g_number"]), "new": g_number,
+                                             "source_rows": part["source_rows"]})
+                    action = "g_filled"
+                else:
+                    mapped = ", ".join(mapped_gs)
+                    add_flag(target_key, f"Register PB {pb_number} maps to multiple G-numbers in the register: {mapped}.",
+                             part["source_rows"], g_number)
+                    action = "ambiguous_pb"
+            else:
+                plan["new_parts"].append({
+                    "key": g_number, "part_number": pb_number, "g_number": g_number,
+                    "description": part["description"], "classification": part["classification"],
+                    "source_rows": part["source_rows"],
+                })
+                action = "new_part"
+
+        for other_pb in part["real_pbs"][1:]:
+            add_flag(target_key, f"Register PB {other_pb} differs from duplicate G {g_number} PB {pb_number}; "
+                     f"using Register PB {pb_number}.", part["source_rows"], g_number)
+        if action != "ambiguous_pb" and g_number.startswith(("KIT-", "ASM-")) and \
+                not con.execute("SELECT 1 FROM assemblies WHERE upper(code)=? LIMIT 1", (g_number,)).fetchone():
+            assembly_type = "KIT" if g_number.startswith("KIT-") else "ASSEMBLY"
+            plan["new_assemblies"].append({
+                "code": g_number, "name": part["description"] or g_number,
+                "type": assembly_type, "drawing_ref": pb_number,
+                "source_rows": part["source_rows"],
+            })
+            if action == "new_part":
+                action = "new_kit_or_assembly"
+        plan["rows"].append({"g_number": g_number, "part_key": target_key, "action": action,
+                             "changes": changes, "source_rows": part["source_rows"]})
+
+    plan["counts"] = {
+        "new_parts": len(plan["new_parts"]),
+        "new_kits_assemblies": len(plan["new_assemblies"]),
+        "g_filled": len(plan["g_filled"]),
+        "pb_filled": len(plan["pb_filled"]),
+        "flags": len(plan["flags"]),
+    }
+    return plan
+
+
 def _cost_header_map(row) -> dict[str, int]:
     return {re.sub(r"\s+", " ", clean(value)).strip().lower(): idx
             for idx, value in enumerate(row) if value not in (None, "")}
@@ -1062,6 +1252,16 @@ def _cost_part_key(part_number: str, drawing_number: str, description: str,
         return existing_by_g.get(g_number, g_number)
     pb_number = clean(drawing_number).upper()
     return existing_by_pb.get(pb_number) or part_key(pb_number, description)
+
+
+def _cost_real_pb(drawing_number: str, g_number: str) -> str:
+    pb_number = clean(drawing_number).upper()
+    g_number = clean(g_number).upper()
+    if not pb_number or pb_number in REGISTER_NON_PB_VALUES or pb_number == g_number:
+        return ""
+    if g_number == "G20C26-0001-SS1" and pb_number == "B-720-8MGT-15-G":
+        return ""
+    return pb_number
 
 
 def _cost_import_flags(con: sqlite3.Connection, shared_pbs: dict[str, list[str]],
@@ -1182,6 +1382,7 @@ def parse_cost_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
         existing_assembly_names = {row["code"]: clean(row["name"]) for row in
                                    con.execute("SELECT code,name FROM assemblies")}
         parts_by_key, pb_to_g, duplicate_rows, assemblies_by_code = {}, {}, {}, {}
+        real_pbs_by_key: dict[str, list[str]] = {}
         local_supply_kits, import_info_flags = set(), []
         sheet_error_flags = []
         assembly_description_sources: dict[str, set[str]] = {}
@@ -1223,7 +1424,7 @@ def parse_cost_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
             if exw_cny is not None and markup_cny is not None:
                 expected_exw_usd = (exw_cny + markup_cny) * COST_FX_DEFAULTS["CNY"]
             record = {
-                "part_number": "" if part_number == "G20C26-0001-SS1" else drawing_number or part_number,
+                "part_number": _cost_real_pb(drawing_number, part_number),
                 "g_number": part_number,
                 "description": description, "classification": clean(value(cached_row, classification_col)),
                 "hs_code": clean(value(cached_row, hs_col)),
@@ -1324,6 +1525,9 @@ def parse_cost_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
                 continue
             key = _cost_part_key(part_number, drawing_number, description, existing_by_g, existing_by_pb)
             record.update({"key": key, "source_row": row_index})
+            real_pb = _cost_real_pb(drawing_number, part_number)
+            if real_pb:
+                real_pbs_by_key.setdefault(key, []).append(real_pb)
             previous = parts_by_key.get(key)
             previous_exw, current_exw = number(previous.get("exw_cny")) if previous else None, number(record["exw_cny"])
             if previous is None or (current_exw is not None and
@@ -1331,10 +1535,16 @@ def parse_cost_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
                 parts_by_key[key] = record
             if part_number:
                 duplicate_rows.setdefault(part_number, []).append(row_index)
-                if drawing_number:
-                    pb_to_g.setdefault(drawing_number, set()).add(part_number)
+                real_pb = _cost_real_pb(drawing_number, part_number)
+                if real_pb:
+                    pb_to_g.setdefault(real_pb, set()).add(part_number)
 
         parsed["parts"] = list(parts_by_key.values())
+        for part in parsed["parts"]:
+            if not part.get("part_number"):
+                real_pbs = real_pbs_by_key.get(part["key"], [])
+                if real_pbs:
+                    part["part_number"] = real_pbs[0]
         duplicates = {g_number: rows for g_number, rows in duplicate_rows.items() if len(rows) > 1}
         shared_pbs = {pb: sorted(g_numbers) for pb, g_numbers in pb_to_g.items() if len(g_numbers) > 1}
         for part in parsed["parts"]:
@@ -1599,7 +1809,10 @@ def commit_cost_workbook(preview_id: str, con: sqlite3.Connection) -> dict:
             values = [part["key"], *(part[field] for field in part_fields), now()]
             provided_fields = part.get("_provided_fields", set(part_fields))
             identity_updates = {
-                "part_number": """part_number=CASE WHEN upper(excluded.g_number)='G20C26-0001-SS1' THEN ''
+                "part_number": """part_number=CASE
+                    WHEN upper(excluded.g_number)='G20C26-0001-SS1' THEN ''
+                    WHEN upper(parts.part_number)=upper(excluded.g_number)
+                    THEN COALESCE(NULLIF(excluded.part_number,''),'')
                     ELSE COALESCE(NULLIF(excluded.part_number,''),parts.part_number) END""",
                 "g_number": "g_number=COALESCE(NULLIF(excluded.g_number,''),parts.g_number)",
                 "description": "description=COALESCE(NULLIF(excluded.description,''),parts.description)",
@@ -1805,6 +2018,19 @@ def preview_import(path: str | Path, con: sqlite3.Connection, mode: str = "workb
     return result
 
 
+def preview_register_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
+    parsed = parse_register_workbook(path)
+    plan = _register_plan(con, parsed)
+    preview_id = uuid.uuid4().hex
+    result = {"preview_id": preview_id, "mode": "part_register", "filename": Path(path).name,
+              "counts": plan["counts"], "new_parts": plan["new_parts"],
+              "new_kits_assemblies": plan["new_assemblies"], "g_filled": plan["g_filled"],
+              "pb_filled": plan["pb_filled"], "flags": plan["flags"], "rows": plan["rows"]}
+    PREVIEWS[preview_id] = {"path": str(path), "parsed": parsed, "plan": plan,
+                            "result": result, "mode": "part_register"}
+    return result
+
+
 def upsert_part(con: sqlite3.Connection, part: dict) -> None:
     con.execute("""INSERT INTO parts(key,part_number,g_number,description,material,classification,supplier,
                  supplier_type,hs_code,weight_kg,suggested_code,notes,updated)
@@ -1905,6 +2131,46 @@ def commit_import(preview_id: str, selected: list[str] | None, con: sqlite3.Conn
     con.commit()
     PREVIEWS.pop(preview_id, None)
     return {"ok": True, "assemblies": sorted(codes), "raw_path": raw_path}
+
+
+def commit_register_workbook(preview_id: str, con: sqlite3.Connection) -> dict:
+    pending = PREVIEWS.get(preview_id)
+    if not pending or pending.get("mode") != "part_register":
+        raise ValueError("Register workbook preview has expired; upload the file again.")
+    plan = _register_plan(con, pending["parsed"])
+    source = Path(pending["path"])
+    if source.is_file() and not source.name.startswith(".preview_"):
+        RAW.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, RAW / f"{datetime.now():%Y%m%d-%H%M%S}_{Path(source).name}")
+    con.execute("SAVEPOINT part_register_import")
+    try:
+        for part in plan["new_parts"]:
+            con.execute("""INSERT INTO parts(key,part_number,g_number,description,classification,updated)
+                VALUES(?,?,?,?,?,?)""",
+                        (part["key"], part["part_number"], part["g_number"], part["description"],
+                         part["classification"], now()))
+        for update in plan["updates"]:
+            fields = update["fields"]
+            con.execute(f"UPDATE parts SET {','.join(field+'=?' for field in fields)},updated=? WHERE key=?",
+                        (*fields.values(), now(), update["key"]))
+        for assembly in plan["new_assemblies"]:
+            con.execute("""INSERT OR IGNORE INTO assemblies(code,name,type,drawing_ref)
+                VALUES(?,?,?,?)""",
+                        (assembly["code"], assembly["name"], assembly["type"], assembly["drawing_ref"]))
+        for flag in plan["flags"]:
+            con.execute("""INSERT INTO flags(assembly_code,item,issue)
+                SELECT ?,?,? WHERE NOT EXISTS (
+                    SELECT 1 FROM flags WHERE assembly_code=? AND upper(item)=upper(?) AND issue=?)""",
+                        (flag["assembly_code"], flag["item"], flag["issue"],
+                         flag["assembly_code"], flag["item"], flag["issue"]))
+        con.execute("RELEASE SAVEPOINT part_register_import")
+        con.commit()
+    except Exception:
+        con.execute("ROLLBACK TO SAVEPOINT part_register_import")
+        con.execute("RELEASE SAVEPOINT part_register_import")
+        raise
+    PREVIEWS.pop(preview_id, None)
+    return {"ok": True, "counts": plan["counts"]}
 
 
 def parse_price_file(path: str | Path) -> dict:
@@ -2049,7 +2315,7 @@ def master_workbook_export(con: sqlite3.Connection) -> bytes:
     ]
     part_calc = {"PO value USD", "Total landed USD", "Landed AUD", "RRP USD", "Margin %", "Used in"}
     part_rows = []
-    for part in con.execute("SELECT * FROM parts WHERE upper(key) NOT LIKE 'ASM-%' AND upper(key) NOT LIKE 'KIT-%' ORDER BY key"):
+    for part in con.execute("SELECT * FROM parts ORDER BY key"):
         record = dict(part)
         cost = latest_cost(con, record["key"])
         try:
@@ -2060,7 +2326,7 @@ def master_workbook_export(con: sqlite3.Connection) -> bytes:
         used_in = con.execute("SELECT COUNT(DISTINCT assembly_code) FROM bom_lines WHERE part_key=?",
                               (record["key"],)).fetchone()[0]
         part_rows.append([
-            record["key"], record.get("part_number") or record["key"], record.get("g_number"), record.get("description"),
+            record["key"], record.get("part_number"), record.get("g_number"), record.get("description"),
             record.get("material"), record.get("classification"), record.get("supplier_type"),
             record.get("supplier"), record.get("suggested_code"), cost["unit_cost"] if cost else None,
             cost["currency"] if cost else None, cost["date"] if cost else None, record.get("hs_code"),
@@ -2189,12 +2455,15 @@ def workbook_export(con: sqlite3.Connection, order: dict[str, float] | None = No
 
 def detect_import_mode(path: str | Path, requested: str = "workbook") -> str:
     requested = clean(requested).lower()
-    if requested in ("prices", "cad", "cost_workbook"):
+    if requested in ("prices", "cad", "cost_workbook", "part_register"):
         return requested
     if Path(path).suffix.lower() in (".xlsx", ".xlsm"):
         workbook = openpyxl.load_workbook(path, read_only=True, data_only=True)
         try:
             names = set(workbook.sheetnames)
+            if any(_register_header_indices(next(sheet.iter_rows(
+                    min_row=1, max_row=1, values_only=True), ())) for sheet in workbook.worksheets):
+                return "part_register"
         finally:
             workbook.close()
         if "Settings" in names:
@@ -2891,13 +3160,18 @@ def bom_check(con: sqlite3.Connection, code: str | None = None, show_accepted: b
               inspect_drawing_text: bool = True) -> list[dict]:
     assemblies = {row["code"]: dict(row) for row in con.execute("SELECT * FROM assemblies")}
     lines = dict_rows(con.execute("""SELECT b.*,p.g_number,p.suggested_code,p.supplier,p.local_supply,
-                                     p.description AS master_description
+                                     p.part_number,p.description AS master_description
                                      FROM bom_lines b LEFT JOIN parts p ON p.key=b.part_key
                                      ORDER BY b.assembly_code,b.sort,b.id"""))
     lines_by_code: dict[str, list[dict]] = {}
     for line in lines:
         lines_by_code.setdefault(line["assembly_code"], []).append(line)
     findings: list[dict] = []
+    register_flags_by_part: dict[str, list[str]] = defaultdict(list)
+    for flag in con.execute("""SELECT item,issue FROM flags WHERE assembly_code='' AND resolved=0 ORDER BY id"""):
+        issue = clean(flag["issue"])
+        if issue.lower().startswith("register pb "):
+            register_flags_by_part[clean(flag["item"]).upper()].append(issue)
 
     def add(assembly_code, item, line_id, part_key_value, severity, check, message, **extra):
         findings.append({"code": assembly_code, "item": clean(item), "line_id": line_id,
@@ -2931,10 +3205,18 @@ def bom_check(con: sqlite3.Connection, code: str | None = None, show_accepted: b
                 add(assembly_code, item, line["id"], line.get("part_key"), "red", "subassembly_cycle",
                     f"Subassembly cycle detected: {cycles[line['id']]}.")
             key = line.get("part_key") or ""
-            if key and key not in assemblies and not key.startswith("HW:"):
-                if not clean(line.get("g_number")):
-                    add(assembly_code, item, line["id"], key, "amber", "missing_register_number",
-                        f"{key} is not in the Register (G-Number is blank).")
+            if key and key not in assemblies:
+                g_number = clean(line.get("g_number"))
+                if not g_number:
+                    add(assembly_code, item, line["id"], key, "amber", "missing_g_number",
+                        f"{key} has no G-number.")
+                elif ";" in g_number or "," in g_number:
+                    add(assembly_code, item, line["id"], key, "red", "multiple_g_numbers",
+                        f"{key} has multiple G-numbers: {g_number}.")
+                for identity in {clean(key).upper(), clean(g_number).upper(),
+                                 clean(line.get("part_number")).upper()} - {""}:
+                    for issue in register_flags_by_part.get(identity, []):
+                        add(assembly_code, item, line["id"], key, "amber", "register_pb_conflict", issue)
             if key.startswith("HW:") and not clean(line.get("suggested_code")) and not clean(line.get("g_number")):
                 add(assembly_code, item, line["id"], key, "info", "hardware_without_code",
                     "Hardware has no suggested code or G-Number.")
@@ -4497,7 +4779,7 @@ await combinedViewV4();if(Object.keys(order).length){const query=new URLSearchPa
 async function combinedViewV4(){const host=$('#combined');if(!host)return;if(!Object.keys(order).length){host.innerHTML='<h3>Combined BOM</h3><p class="muted">Set quantities above to build an order.</p>';window.combinedLineCount=0;return}const d=await api('order/combined',json('POST',{order,overage:Number(window.overage||0)}));window.combinedLineCount=d.lines?.length||0;host.innerHTML=`<h3>Combined BOM · ${window.combinedLineCount} lines</h3><div class="scroll"><table><thead><tr><th>Section</th><th>Part Number</th><th>G-Number</th><th>Description</th><th>Material</th><th>Supplier</th><th>Total Qty</th><th>Used in</th><th>Ext cost AUD</th></tr></thead><tbody>${(d.lines||[]).map(x=>`<tr><td>${esc(x.section||'')}</td><td>${esc(x.part_number||x.part_number_raw||'')}</td><td>${esc(x.g_number||'')}</td><td>${esc(x.description||'')}</td><td>${esc(x.material||'')}</td><td>${esc(x.supplier||'')}</td><td>${x.qty}</td><td>${esc(x.used||'')}</td><td>${fmt(x.ext_cost)}</td></tr>`).join('')}</tbody></table></div>`}
 async function bomCheckReviewV4(){const showInfo=!!window.reviewShowInfo,showAccepted=!!window.showAccepted,params=showAccepted?'?show_accepted=1':'',data=await api('bom-check'+params),all=data.findings||[],filtered=all.filter(f=>showInfo||f.severity!=='info'),type=window.checkType||'',code=window.checkCode||'',severity=window.checkSeverity||'',byType={};for(const f of filtered)byType[f.check]=(byType[f.check]||[]).concat(f);const pool=filtered.filter(f=>(!type||f.check===type)&&(!code||f.code===code)&&(!severity||f.severity===severity)),key=f=>`${f.code}|${f.item}|${f.check}|${f.message}`,done=new Set(JSON.parse(localStorage.getItem('reviewed-findings')||'[]')),current=pool[window.reviewIndex||0];window.reviewFindings=pool;window.reviewIndex=Math.min(window.reviewIndex||0,Math.max(0,pool.length-1));const grouped=Object.entries(byType).sort((a,b)=>a[0].localeCompare(b[0])).map(([t,fs])=>`<span class="review-group"><button class="${type===t?'active':''}" data-action="review-type" data-type="${esc(t)}">${esc(t.replaceAll('_',' '))} ${fs.length}</button><button data-action="accept-review-group" data-type="${esc(t)}" data-count="${fs.length}" title="Accept all in group">Accept all</button></span>`).join(''),progress=pool.filter(f=>done.has(key(f))).length;
 if(!current){$('#app').innerHTML=`<h2>BOM Check · Review</h2><div class="toolbar"><label><input type="checkbox" data-action="review-show-info" ${showInfo?'checked':''}> Show info (${all.filter(f=>f.severity==='info').length})</label><label><input type="checkbox" data-action="review-show-accepted" ${showAccepted?'checked':''}> Show accepted</label><button data-action="review-all-clear">All clear</button></div><div class="review-groups">${grouped}</div><div class="card"><h3>All clear</h3><p>No findings match this filter.</p></div>`;return}
-let editor='';if(current.line_id){const a=await api('assembly/'+encodeURIComponent(current.code)),line=a.bom.find(x=>Number(x.id)===Number(current.line_id));if(line)editor=`<div class="grid">${[['item','Item'],['qty','Qty'],['part_number_raw','Part number'],['description','Description'],['material','Material'],['section','Section']].map(([f,l])=>`<label>${l}<input class="field" data-review-field="${f}" data-table="bom_lines" data-rowid="${line.id}" value="${esc(line[f]??'')}"></label>`).join('')}</div>`}else if(current.part_key&&['missing_supplier','missing_register_number'].includes(current.check)){const p=await api('part/'+encodeURIComponent(current.part_key)),field=current.check==='missing_supplier'?'supplier':'g_number';editor=`<label>${field==='supplier'?'Supplier':'G-number'} <input class="field" data-review-field="${field}" data-table="parts" data-rowid="${esc(current.part_key)}" value="${esc(p.part[field]||'')}"></label>`}
+let editor='';if(current.line_id){const a=await api('assembly/'+encodeURIComponent(current.code)),line=a.bom.find(x=>Number(x.id)===Number(current.line_id));if(line)editor=`<div class="grid">${[['item','Item'],['qty','Qty'],['part_number_raw','Part number'],['description','Description'],['material','Material'],['section','Section']].map(([f,l])=>`<label>${l}<input class="field" data-review-field="${f}" data-table="bom_lines" data-rowid="${line.id}" value="${esc(line[f]??'')}"></label>`).join('')}</div>`}else if(current.part_key&&['missing_supplier','missing_register_number','missing_g_number'].includes(current.check)){const p=await api('part/'+encodeURIComponent(current.part_key)),field=current.check==='missing_supplier'?'supplier':'g_number';editor=`<label>${field==='supplier'?'Supplier':'G-number'} <input class="field" data-review-field="${field}" data-table="parts" data-rowid="${esc(current.part_key)}" value="${esc(p.part[field]||'')}"></label>`}
 let fix='';if(current.check==='drawing_revision_mismatch')fix=`<button class="primary" data-action="review-set-revision" data-code="${esc(current.code)}" data-revision="${esc(current.drawing_revision||'')}">Set BOM rev to ${esc(current.drawing_revision||'?')} (from drawing)</button>`;else if(current.check==='missing_price')fix=`<button data-action="review-open-costing" data-code="${esc(current.part_key||'')}" data-scope="part">Open costing</button>`;else if(current.check==='empty_line')fix=`<button class="primary" data-action="review-delete-empty" data-line-id="${current.line_id}">Delete line</button>`;else if(current.check==='no_bom_lines')fix=`<button data-action="open-assembly" data-code="${esc(current.code)}">Open assembly</button>`;else if(!editor)fix=`<button data-action="finding-navigation" data-code="${esc(current.code)}" data-item="${esc(current.item)}" data-line-id="${current.line_id||''}" data-part-key="${esc(current.part_key||'')}">Open finding</button>`;
 $('#app').innerHTML=`<h2>BOM Check · Review</h2><div class="toolbar"><label>Assembly <select class="field" data-action="review-filter-code"><option value="">All</option>${[...new Set(filtered.map(f=>f.code))].map(c=>`<option ${code===c?'selected':''}>${esc(c)}</option>`).join('')}</select></label><label>Severity <select class="field" data-action="review-filter-severity"><option value="">All</option>${['red','amber','info'].map(s=>`<option ${severity===s?'selected':''}>${s}</option>`).join('')}</select></label><label><input type="checkbox" data-action="review-show-info" ${showInfo?'checked':''}> Show info (${all.filter(f=>f.severity==='info').length})</label><label><input type="checkbox" data-action="review-show-accepted" ${showAccepted?'checked':''}> Show accepted</label><span>${progress}/${pool.length} reviewed</span></div><div class="review-progress"><span style="width:${pool.length?progress/pool.length*100:100}%"></span></div><div class="review-groups">${grouped}</div><div class="card"><div class="toolbar"><span class="status-pill status-${current.severity}">${esc(current.severity)}</span><b>${esc(current.code)} · ${esc(current.item||'Assembly')}</b><span>${window.reviewIndex+1} of ${pool.length}</span></div><h3>${esc(current.check.replaceAll('_',' '))}</h3><p>${esc(current.message)}</p>${editor}${fix}<div class="toolbar"><button data-action="review-prev">Previous</button><button data-action="review-skip">Skip</button>${current.ignored?'<span>Accepted</span>':`<button data-action="accept-finding" data-code="${esc(current.code)}" data-item="${esc(current.item)}" data-check="${esc(current.check)}" data-message="${esc(current.message)}">Accept</button>`}<button class="primary" data-action="review-fix-next">Fix &amp; Next</button><button data-action="review-next">Next</button></div></div>`}
 partsView=partsViewV4;assemblyView=assembliesViewV4;orderView=orderViewV4;bomCheckView=bomCheckReviewV4;
@@ -4516,7 +4798,45 @@ async function dataViewV4(showAll=!!window.showAllRaw){window.showAllRaw=showAll
 const unmatched=(d.unmatched_files||[]).map(f=>f.import_mode==='master_data'||f.import_mode==='cost_workbook'?`<div class="map-file-row"><span>${esc(f.filename)}</span><span class="muted">${f.import_mode==='master_data'?'Master workbook':'Cost workbook'}</span><button data-action="folder-import" data-path="${esc(f.path)}">Import this workbook</button></div>`:`<div class="map-file-row"><span>${esc(f.filename)}</span><select class="field" data-folder-path="${esc(f.path)}"><option value="">Choose assembly</option>${d.assemblies.map(a=>`<option value="${esc(a.code)}" ${a.code===f.suggested_assembly?'selected':''}>${esc(a.code)}</option>`).join('')}</select><button data-action="map-folder-file" data-path="${esc(f.path)}" data-suggested="${esc(f.suggested_assembly||'')}">Map</button><span class="muted">${f.kind==='PRODUCTION PACK'?'Production pack':'Drawing'}</span></div>`).join('');
 $('#app').innerHTML=`<h2>DATA</h2>${result?`<div class="alert">${esc(JSON.stringify(result))}</div>`:''}<div class="card master-card"><h3>Master data</h3><p>One workbook import for Master, cost, starter BOM or CAD files. Review the preview before committing.</p><a class="button-link" href="/api/export/master.xlsx">Download master Excel</a><div class="toolbar"><input type="file" id="importfile" accept=".xlsx,.xlsm,.csv"><button class="primary" data-action="preview-master-upload">Preview upload</button></div><div id="cad-assembly-wrap" hidden><label>Assembly <select id="cadassembly" class="field">${d.assemblies.map(a=>`<option value="${esc(a.code)}">${esc(a.code)}</option>`).join('')}</select></label></div><div id="preview" class="preview"></div></div><div class="split"><div class="card"><h3>Catalogue images</h3><p>Preview matched products before importing a catalogue PDF, ZIP or named images.</p><input type="file" id="image-import-file" accept=".pdf,.zip,.png,.jpg,.jpeg,.webp"><button data-action="preview-images">Preview image import</button><div id="image-preview"></div></div><div class="card"><h3>Watched folders</h3><label>Images / catalogue folder <input id="images-folder" class="field" style="width:100%" value="${esc(settings.images_folder)}"></label><label>Drawings / packs folder <input id="drawings-folder" class="field" style="width:100%" value="${esc(settings.drawings_folder)}"></label><div class="toolbar"><button data-action="save-watched">Save folders</button><button data-action="refresh-watched">Scan now</button></div><p class="hint">Images are copied into the data folder. Drawings and packs are matched by product code or confirmed mapping.</p>${unmatched||'<p class="muted">No unmatched files.</p>'}</div></div><div class="card"><h3>Data folder</h3><p>Current: <code>${esc(settings.data_dir)}</code></p><label>New data folder <input id="new-data-dir" class="field" style="width:100%"></label><label><input id="copy-data-dir" type="checkbox"> Copy current data</label><button data-action="save-data-dir">Save for next restart</button><p>${esc(settings.one_pc_at_a_time)}</p></div><div class="card"><h3>Recent changes</h3>${changes||'<p class="muted">No edits yet.</p>'}</div><div class="card"><h3>Imports copied to raw/</h3>${d.raw.map(x=>`<p>${esc(x)}</p>`).join('')||'<p class="muted">None yet.</p>'}${d.raw_limited?`<button data-action="show-all-raw">Show all (${d.raw_total})</button>`:showAll?'<button data-action="show-less-raw">Show less</button>':''}</div><details class="card"><summary>Danger zone</summary><p>Type DELETE to flush all Assembly Builder data.</p><input class="field" id="flush-confirm"><button class="danger" data-action="flush-data">Flush all data</button></details>`}
 dataView=dataViewV4;
-async function previewMasterUpload(){try{const file=$('#importfile').files[0];if(!file)throw Error('Choose a workbook or CAD list');const form=new FormData();form.append('file',file);form.append('mode','workbook');if($('#cadassembly'))form.append('assembly_code',$('#cadassembly').value);const response=await fetch('/api/import/preview',{method:'POST',headers:{'X-PB-App':'1'},body:form}),data=await response.json();if(!response.ok)throw Error(data.error);window.previewId=data.preview_id;const label={master_data:'Master workbook',cost_workbook:'Cost workbook',workbook:'Starter BOM workbook',cad:'CAD list',prices:'Prices'}[data.mode]||data.mode,changes=data.changes||[];$('#preview').innerHTML=`<h4>Detected: ${label} · ${esc(data.filename||file.name)}</h4>${data.mode==='master_data'?`<p>${changes.length} changed values. Zero means this workbook matches the current master data.</p><div class="scroll"><table><thead><tr><th>Table</th><th>Record</th><th>Field</th><th>Current</th><th>Upload</th></tr></thead><tbody>${changes.slice(0,150).map(c=>(c.changes||[]).map(v=>`<tr><td>${esc(c.table)}</td><td>${esc(c.key)}</td><td>${esc(v.field)}</td><td>${esc(v.old??'—')}</td><td>${esc(v.new??'—')}</td></tr>`).join('')).join('')}</tbody></table></div>`:data.mode==='cost_workbook'?`<p>${data.counts.parts} part changes · ${data.counts.assemblies} assemblies · ${data.counts.kits} kits · ${data.counts.master_rows} Master rows</p><details><summary>Changed values</summary><pre>${esc(JSON.stringify(changes,null,2))}</pre></details>`:`<p>${data.counts?.assemblies||0} assemblies · ${data.counts?.parts||0} parts · ${data.counts?.lines||0} changed lines</p><details><summary>Preview changes</summary><pre>${esc(JSON.stringify(data,null,2))}</pre></details>`}<button class="primary" data-action="commit-import">${data.mode==='master_data'?'Commit master data':'Commit import'}</button>`}catch(e){error(e)}}
+async function previewMasterUpload(){
+ try{
+  const file=$('#importfile').files[0];
+  if(!file)throw Error('Choose a workbook or CAD list');
+  const form=new FormData();
+  form.append('file',file);
+  form.append('mode','workbook');
+  if($('#cadassembly'))form.append('assembly_code',$('#cadassembly').value);
+  const response=await fetch('/api/import/preview',{method:'POST',headers:{'X-PB-App':'1'},body:form});
+  const data=await response.json();
+  if(!response.ok)throw Error(data.error);
+  window.previewId=data.preview_id;
+  if(data.mode==='part_register'){
+   const counts=data.counts||{};
+   const rows={new_parts:data.new_parts,new_kits_assemblies:data.new_kits_assemblies,
+    g_filled:data.g_filled,pb_filled:data.pb_filled,flags:data.flags,register_rows:data.rows};
+   $('#preview').innerHTML=`<h4>Detected: Register_Part_Numbers workbook · ${esc(data.filename||file.name)}</h4>
+    <p>${counts.new_parts||0} new parts · ${counts.new_kits_assemblies||0} new kits/assemblies ·
+    ${counts.g_filled||0} G filled · ${counts.pb_filled||0} PB filled · ${counts.flags||0} flags</p>
+    <details><summary>Register rows and flags</summary><pre>${esc(JSON.stringify(rows,null,2))}</pre></details>
+    <button class="primary" data-action="commit-import">Commit register import</button>`;
+   return;
+  }
+  const label={master_data:'Master workbook',cost_workbook:'Cost workbook',workbook:'Starter BOM workbook',
+   cad:'CAD list',prices:'Prices'}[data.mode]||data.mode,changes=data.changes||[];
+  $('#preview').innerHTML=`<h4>Detected: ${label} · ${esc(data.filename||file.name)}</h4>
+   ${data.mode==='master_data'?`<p>${changes.length} changed values. Zero means this workbook matches the current master data.</p>
+   <div class="scroll"><table><thead><tr><th>Table</th><th>Record</th><th>Field</th><th>Current</th><th>Upload</th></tr></thead>
+   <tbody>${changes.slice(0,150).map(c=>(c.changes||[]).map(v=>`<tr><td>${esc(c.table)}</td><td>${esc(c.key)}</td>
+   <td>${esc(v.field)}</td><td>${esc(v.old??'—')}</td><td>${esc(v.new??'—')}</td></tr>`).join('')).join('')}</tbody></table></div>`
+   :data.mode==='cost_workbook'?`<p>${data.counts.parts} part changes · ${data.counts.assemblies} assemblies ·
+   ${data.counts.kits} kits · ${data.counts.master_rows} Master rows</p><details><summary>Changed values</summary>
+   <pre>${esc(JSON.stringify(changes,null,2))}</pre></details>`
+   :`<p>${data.counts?.assemblies||0} assemblies · ${data.counts?.parts||0} parts ·
+   ${data.counts?.lines||0} changed lines</p><details><summary>Preview changes</summary>
+   <pre>${esc(JSON.stringify(data,null,2))}</pre></details>`}
+   <button class="primary" data-action="commit-import">${data.mode==='master_data'?'Commit master data':'Commit import'}</button>`;
+ }catch(e){error(e)}
+}
 async function folderImportPreview(el){try{const data=await api('folder-import/preview',json('POST',{path:el.dataset.path}));window.previewId=data.preview_id;$('#preview').innerHTML=`<h4>Detected: ${data.mode==='master_data'?'Master workbook':'Cost workbook'} · ${esc(data.filename)}</h4><p>${(data.changes||[]).length} changed records</p><details><summary>Preview changes</summary><pre>${esc(JSON.stringify(data.changes||[],null,2))}</pre></details><button class="primary" data-action="commit-import">Commit import</button>`;$('#preview').scrollIntoView({behavior:'smooth'})}catch(e){error(e)}}
 async function commitImportV4(){await api('import/commit',json('POST',{preview_id:window.previewId||previewId}));window.dataActionResult={ok:true,message:'Workbook import committed'};dataView()}
 async function setBOMRevision(code,revision){await api('bom-check/revision',json('POST',{code,revision}));window.reviewIndex=0;bomCheckView()}
@@ -4991,6 +5311,11 @@ class Handler(BaseHTTPRequestHandler):
                     PREVIEWS[result["preview_id"]]["path"] = str(temp)
                     PREVIEWS[result["preview_id"]]["filename"] = name
                     return _api_json(self, result)
+                if mode == "part_register":
+                    result = preview_register_workbook(temp, con)
+                    result["filename"] = name
+                    PREVIEWS[result["preview_id"]]["filename"] = name
+                    return _api_json(self, result)
                 if mode == "cost_workbook":
                     result = preview_cost_workbook(temp, con)
                     result["filename"] = name
@@ -5145,6 +5470,7 @@ class Handler(BaseHTTPRequestHandler):
                 source = pending.get("path")
                 result = commit_master_workbook(body["preview_id"], con) if pending.get("mode") == "master_data" \
                     else commit_cost_workbook(body["preview_id"], con) if pending.get("mode") == "cost_workbook" \
+                    else commit_register_workbook(body["preview_id"], con) if pending.get("mode") == "part_register" \
                     else commit_import(body["preview_id"], body.get("assemblies"), con)
                 if source and Path(source).name.startswith(".preview_"):
                     Path(source).unlink(missing_ok=True)

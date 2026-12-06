@@ -1029,7 +1029,7 @@ class AssemblyBuilderTests(unittest.TestCase):
                          "drawing_revision_mismatch", "pack_revision_mismatch",
                          "unresolved_flag", "shared_description_differs",
                          "description_numbers_differ", "item_number_gap",
-                         "missing_register_number", "missing_drawing", "hardware_without_code",
+                         "missing_g_number", "missing_drawing", "hardware_without_code",
                          "missing_price", "missing_supplier", "missing_production_pack"} <= checks)
         invalid = next(row for row in findings if row["check"] == "invalid_quantity")
         self.con.execute('INSERT INTO check_ignores(code,item,"check",message,note,ts) VALUES(?,?,?,?,?,?)',
@@ -1039,6 +1039,183 @@ class AssemblyBuilderTests(unittest.TestCase):
         accepted = next(row for row in ab.bom_check(self.con, show_accepted=True)
                         if row["check"] == "invalid_quantity")
         self.assertTrue(accepted["ignored"])
+
+    def test_register_workbook_fills_identities_handles_duplicates_and_reimports_idempotently(self):
+        self.con.executemany("""INSERT INTO parts(key,part_number,g_number,description,classification)
+            VALUES(?,?,?,?,?)""", [
+            ("G-EXIST", "G-EXIST", "G-EXIST", "", ""),
+            ("PB-FILL", "PB-FILL", "", "Existing PB identity", "Existing"),
+            ("PB-AMB", "PB-AMB", "", "Ambiguous PB", ""),
+            ("G-CONFLICT", "APP-PB", "G-CONFLICT", "", ""),
+            ("G-KEEP", "PB-KEEP", "G-KEEP", "Keep description", "Keep class"),
+        ])
+        self.con.commit()
+
+        workbook = openpyxl.Workbook()
+        sheet = workbook.active
+        sheet.title = "Master"
+        sheet.append(["PartsBender\nPart Number", "PartsBender 3D\nDrawing #/ Ref",
+                      "PartsBender Description", "Classification", "Classification Description"])
+        sheet.append(["G-EXIST", "PB-EXIST", "Existing row description", "C1", ""])
+        sheet.append(["G-FILL", "PB-FILL", "Unique PB match", "C2", ""])
+        sheet.append(["G-AMB-1", "PB-AMB", "Ambiguous one", "C3", ""])
+        sheet.append(["G-AMB-2", "PB-AMB", "Ambiguous two", "C3", ""])
+        sheet.append(["G-NEW", "PB-NEW", "New part", "C4", ""])
+        sheet.append(["KIT-NEW", "PB-KIT", "New kit", "C5", ""])
+        sheet.append(["G-DUP", "G-DUP", "Duplicate G", "C6", ""])
+        sheet.append(["G-DUP", "PB-FIRST", "Duplicate G", "C6", ""])
+        sheet.append(["G-DUP", "PB-SECOND", "Duplicate G", "C6", ""])
+        sheet.append(["G-CONFLICT", "REGISTER-PB", "Conflict row", "C7", ""])
+        sheet.append(["G-KEEP", "PB-KEEP", "Do not replace description", "Other class", ""])
+        path = Path(self.temp.name) / "register.xlsx"
+        workbook.save(path)
+
+        self.assertEqual(ab.detect_import_mode(path), "part_register")
+        preview = ab.preview_register_workbook(path, self.con)
+        self.assertEqual(preview["counts"], {
+            "new_parts": 3, "new_kits_assemblies": 1, "g_filled": 1, "pb_filled": 1, "flags": 3,
+        })
+        self.assertEqual(preview["new_parts"][0]["key"], "G-NEW")
+        self.assertEqual(preview["new_kits_assemblies"][0]["type"], "KIT")
+        self.assertEqual(len(preview["g_filled"]), 1)
+        self.assertEqual(len(preview["pb_filled"]), 1)
+        self.assertTrue(any("maps to multiple G-numbers" in flag["issue"] for flag in preview["flags"]))
+        self.assertTrue(any("differs from duplicate G G-DUP PB PB-FIRST" in flag["issue"]
+                            for flag in preview["flags"]))
+        self.assertTrue(any(flag["issue"] == "Register PB REGISTER-PB differs from app PB APP-PB"
+                            for flag in preview["flags"]))
+
+        result = ab.commit_register_workbook(preview["preview_id"], self.con)
+        self.assertEqual(result["counts"], preview["counts"])
+        self.assertEqual(tuple(self.con.execute(
+            "SELECT part_number,description,classification FROM parts WHERE key='G-EXIST'").fetchone()),
+            ("PB-EXIST", "Existing row description", "C1"))
+        self.assertEqual(self.con.execute("SELECT g_number FROM parts WHERE key='PB-FILL'").fetchone()[0],
+                         "G-FILL")
+        self.assertEqual(self.con.execute("SELECT g_number FROM parts WHERE key='PB-AMB'").fetchone()[0], "")
+        self.assertEqual(self.con.execute("SELECT part_number FROM parts WHERE key='G-CONFLICT'").fetchone()[0],
+                         "APP-PB")
+        self.assertEqual(tuple(self.con.execute(
+            "SELECT description,classification FROM parts WHERE key='G-KEEP'").fetchone()),
+            ("Keep description", "Keep class"))
+        self.assertEqual(self.con.execute("SELECT part_number FROM parts WHERE key='G-DUP'").fetchone()[0],
+                         "PB-FIRST")
+        self.assertEqual(tuple(self.con.execute(
+            "SELECT type,name,drawing_ref FROM assemblies WHERE code='KIT-NEW'").fetchone()),
+            ("KIT", "New kit", "PB-KIT"))
+        self.assertEqual(self.con.execute(
+            "SELECT COUNT(*) FROM bom_lines WHERE assembly_code='KIT-NEW'").fetchone()[0], 0)
+
+        second = ab.preview_register_workbook(path, self.con)
+        self.assertEqual(second["counts"], {
+            "new_parts": 0, "new_kits_assemblies": 0, "g_filled": 0, "pb_filled": 0, "flags": 0,
+        })
+
+    def test_cost_duplicate_keeps_real_drawing_number_from_nonwinning_row(self):
+        self.con.execute("""INSERT INTO parts(key,part_number,g_number)
+                            VALUES('PB303','HW-LE-M10-ZP','HW-LE-M10-ZP')""")
+        self.con.commit()
+        workbook = openpyxl.Workbook()
+        sheet = workbook.active
+        sheet.title = "Master"
+        sheet.append(["Part Number", "Drawing Number", "Description", "EXW CNY"])
+        sheet.append(["HW-LE-M10-ZP", "HW-LE-M10-ZP", "Hex nut", 10])
+        sheet.append(["HW-LE-M10-ZP", "PB303", "Hex nut", 12])
+        path = Path(self.temp.name) / "cost-duplicate.xlsx"
+        workbook.save(path)
+
+        preview = ab.preview_cost_workbook(path, self.con)
+        parsed_part = ab.PREVIEWS[preview["preview_id"]]["parsed"]["parts"][0]
+        self.assertEqual(parsed_part["exw_cny"], 10)
+        self.assertEqual(parsed_part["part_number"], "PB303")
+        ab.commit_cost_workbook(preview["preview_id"], self.con)
+        self.assertEqual(self.con.execute("SELECT part_number FROM parts WHERE key='PB303'").fetchone()[0],
+                         "PB303")
+
+    def test_register_upload_preview_and_commit_use_auto_detected_flow(self):
+        workbook = openpyxl.Workbook()
+        sheet = workbook.active
+        sheet.title = "Master"
+        sheet.append(["PartsBender\nPart Number", "PartsBender 3D\nDrawing #/ Ref",
+                      "PartsBender Description", "Classification"])
+        sheet.append(["G-HTTP", "PB-HTTP", "HTTP register part", "C8"])
+        path = Path(self.temp.name) / "register-upload.xlsx"
+        workbook.save(path)
+        boundary = "----AssemblyBuilderRegisterTest"
+        content = path.read_bytes()
+        body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"mode\"\r\n\r\nworkbook\r\n"
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"register.xlsx\"\r\n"
+                "Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\r\n\r\n").encode() \
+            + content + f"\r\n--{boundary}--\r\n".encode()
+        headers = {"Content-Type": f"multipart/form-data; boundary={boundary}", "X-PB-App": "1"}
+
+        with self.http_server() as base:
+            request = Request(base + "/api/import/preview", data=body, method="POST", headers=headers)
+            with urlopen(request) as response:
+                preview = json.loads(response.read())
+            self.assertEqual(preview["mode"], "part_register")
+            self.assertEqual(preview["counts"]["new_parts"], 1)
+            status, response = self.request(
+                base, "POST", "/api/import/commit", {"preview_id": preview["preview_id"]},
+                {"Content-Type": "application/json", "X-PB-App": "1"})
+        committed = json.loads(response)
+        self.assertEqual(status, 200)
+        self.assertEqual(committed["counts"]["new_parts"], 1)
+        self.assertEqual(self.con.execute("SELECT part_number FROM parts WHERE key='G-HTTP'").fetchone()[0],
+                         "PB-HTTP")
+
+    def test_master_round_trip_keeps_blank_pb_blank(self):
+        self.con.execute("""INSERT INTO parts(key,part_number,g_number,description)
+                            VALUES('G-BLANK-PB','','G-BLANK-PB','Part without a drawing')""")
+        self.con.execute("""INSERT INTO parts(key,part_number,g_number,description)
+                            VALUES('KIT-IDENTITY','PB-KIT','KIT-IDENTITY','Kit identity')""")
+        self.con.execute("INSERT INTO assemblies(code,name,type,drawing_ref) "
+                         "VALUES('KIT-IDENTITY','Kit identity','KIT','PB-KIT')")
+        self.con.commit()
+        before = {tuple(row) for row in self.con.execute("SELECT key,part_number,g_number FROM parts")}
+        path = Path(self.temp.name) / "blank-pb-master.xlsx"
+        path.write_bytes(ab.master_workbook_export(self.con))
+        workbook = openpyxl.load_workbook(path, data_only=True)
+        sheet = workbook["Parts"]
+        headers = {cell.value: cell.column for cell in sheet[1]}
+        row_number = next(row[0].row for row in sheet.iter_rows(min_row=2)
+                          if row[headers["Part Key"] - 1].value == "G-BLANK-PB")
+        self.assertIn(sheet.cell(row_number, headers["Part Number"]).value, (None, ""))
+        workbook.close()
+
+        preview = ab.preview_master_workbook(path, self.con)
+        self.assertEqual(preview["changes"], [])
+        ab.commit_master_workbook(preview["preview_id"], self.con)
+        after = {tuple(row) for row in self.con.execute("SELECT key,part_number,g_number FROM parts")}
+        self.assertEqual(after, before)
+
+    def test_bom_check_reports_missing_multiple_and_register_pb_identities(self):
+        self.con.execute("INSERT INTO assemblies(code,name,type) VALUES('KIT-IDENTITY','Identity kit','KIT')")
+        self.con.executemany("""INSERT INTO parts(key,part_number,g_number,description) VALUES(?,?,?,?)""", [
+            ("PB-MISSING-G", "PB-MISSING-G", "", "Missing G part"),
+            ("PB-MULTI-G", "PB-MULTI-G", "G1; G2, G3", "Multiple G part"),
+            ("PB-CONFLICT", "APP-PB", "G-CONFLICT", "Conflicting PB part"),
+        ])
+        self.con.executemany("""INSERT INTO bom_lines(assembly_code,item,qty,part_key,part_number_raw,description,sort)
+            VALUES('KIT-IDENTITY',?,?,?,?,?,?)""", [
+            ("1", 1, "PB-MISSING-G", "PB-MISSING-G", "Missing G part", 0),
+            ("2", 1, "PB-MULTI-G", "PB-MULTI-G", "Multiple G part", 1),
+            ("3", 1, "PB-CONFLICT", "APP-PB", "Conflicting PB part", 2),
+        ])
+        self.con.execute("""INSERT INTO flags(assembly_code,item,issue)
+                            VALUES('','PB-CONFLICT','Register PB REGISTER-PB differs from app PB APP-PB')""")
+        self.con.commit()
+
+        findings = ab.bom_check(self.con, "KIT-IDENTITY")
+        identity_findings = {finding["check"]: finding for finding in findings
+                             if finding["check"] in {"missing_g_number", "multiple_g_numbers",
+                                                     "register_pb_conflict"}}
+        self.assertEqual(set(identity_findings), {"missing_g_number", "multiple_g_numbers",
+                                                  "register_pb_conflict"})
+        self.assertEqual(identity_findings["missing_g_number"]["severity"], "amber")
+        self.assertEqual(identity_findings["multiple_g_numbers"]["severity"], "red")
+        self.assertEqual(identity_findings["register_pb_conflict"]["severity"], "amber")
+        self.assertFalse(any(finding["check"] == "missing_drawing" for finding in findings))
 
     def test_issue_tracking_and_resend_needed(self):
         self.add_assembly("ASM-CHILD", [{"key": "PB-1", "part": "PB-1", "item": "1", "qty": 1}])
