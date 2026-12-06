@@ -301,6 +301,101 @@ class AssemblyBuilderTests(unittest.TestCase):
         self.assertAlmostEqual(next(block["value_after"] for block in us["blocks"]
                                     if block["type"] == "markup"), 150)
 
+    def test_non_china_origin_uses_origin_fx_and_route_settings(self):
+        self.con.execute("INSERT OR REPLACE INTO fx_usd(currency,usd_per_unit,updated) VALUES('ZAR',0.05,'test')")
+        self.con.execute("""INSERT INTO parts(key,part_number,description,origin,origin_currency,origin_cost,weight_kg)
+                            VALUES('ZA-PART','ZA-PART','South African part','ZA','ZAR',100,0)""")
+        self.con.execute("""INSERT INTO destination_overrides(destination,key,value)
+                            VALUES('ZA>US','duty_pct','10')""")
+        self.con.commit()
+
+        result = ab.evaluate_cost_product(self.con, "ZA-PART", "part", "US")
+        self.assertEqual(result["origin"], "ZA")
+        self.assertEqual(result["duty_pct"], 10)
+        self.assertEqual(result["duty_source"], "route")
+        self.assertAlmostEqual(result["po_value_usd"], 5)
+        self.assertAlmostEqual(result["landed_usd"], 5.65)
+
+        self.con.execute("DELETE FROM destination_overrides WHERE destination='ZA>US' AND key='duty_pct'")
+        self.con.commit()
+        default_us = ab.evaluate_cost_product(self.con, "ZA-PART", "part", "US")
+        self.assertEqual(default_us["duty_pct"], 48)
+        self.assertEqual(default_us["duty_source"], "destination")
+
+    def test_origin_matching_destination_is_local_only_for_that_destination(self):
+        self.con.execute("""INSERT INTO parts(key,part_number,description,origin,origin_currency,origin_cost)
+                            VALUES('US-LOCAL','US-LOCAL','US local part','US','USD',100)""")
+        self.con.commit()
+        us = ab.evaluate_cost_product(self.con, "US-LOCAL", "part", "US")
+        au = ab.evaluate_cost_product(self.con, "US-LOCAL", "part", "AU")
+        self.assertTrue(us["local_supply"])
+        self.assertIsNone(us["landed_usd"])
+        self.assertFalse(au["local_supply"])
+        self.assertAlmostEqual(au["po_value_usd"], 100)
+
+    def test_assembly_paint_is_marked_up_before_fx_in_both_flows(self):
+        self.con.execute("""INSERT INTO assemblies(code,name,type,exw_cny,paint_hours,paint_rate_cny,
+                            paint_material_cny,paint_tools_cny)
+                            VALUES('ASM-PAINT-SYNTHETIC','Paint fixture','ASSEMBLY',100,0.25,25,50,0)""")
+        self.con.execute("INSERT INTO parts(key,part_number,exw_cny) VALUES('PAINT-COMP','PAINT-COMP',100)")
+        self.con.execute("""INSERT INTO assemblies(code,name,type,paint_hours,paint_rate_cny,paint_material_cny,
+                            paint_tools_cny) VALUES('ASM-PAINT-ROLLUP','Paint rollup','ASSEMBLY',0.25,25,50,0)""")
+        self.con.execute("""INSERT INTO bom_lines(assembly_code,item,qty,part_key,description)
+                            VALUES('ASM-PAINT-ROLLUP','1',1,'PAINT-COMP','Component')""")
+        self.con.commit()
+
+        assembly = ab.evaluate_cost_product(self.con, "ASM-PAINT-SYNTHETIC", "assembly", "AU")
+        self.assertAlmostEqual(assembly["po_value_usd"], (100 + 56.25) * 1.45 * 0.1503)
+        self.assertIn("paint", [block["type"] for block in ab.get_cost_flow(self.con, "assembly", "AU")])
+        rollup = ab.evaluate_cost_product(self.con, "ASM-PAINT-ROLLUP", "assembly_bom", "AU")
+        self.assertAlmostEqual(rollup["po_value_usd"], (100 + 56.25) * 1.45 * 0.1503)
+        self.assertIn("paint", [block["type"] for block in ab.get_cost_flow(self.con, "assembly_bom", "AU")])
+
+    def test_duty_resolution_precedence_and_exemption(self):
+        self.con.execute("INSERT OR REPLACE INTO cost_settings(key,value) VALUES('duty_pct','1')")
+        self.con.execute("""INSERT INTO parts(key,part_number,exw_cny,hs_code)
+                            VALUES('P-DUTY','P-DUTY',100,'HS-123')""")
+        self.con.execute("""INSERT INTO destination_overrides(destination,key,value)
+                            VALUES('AU','duty_pct','2'),('CN>AU','duty_pct','3')""")
+        self.con.execute("INSERT INTO hs_duty(destination,hs_code,duty_pct) VALUES('AU','HS-123',4)")
+        self.con.execute("INSERT INTO product_dest_duty(product_code,destination,duty_pct) VALUES('P-DUTY','AU',5)")
+        self.con.commit()
+
+        def resolved():
+            result = ab.evaluate_cost_product(self.con, "P-DUTY", "part", "AU")
+            return result["duty_pct"], result["duty_source"]
+
+        self.assertEqual(resolved(), (5, "product"))
+        self.con.execute("DELETE FROM product_dest_duty")
+        self.con.commit()
+        self.assertEqual(resolved(), (4, "HS"))
+        self.con.execute("DELETE FROM hs_duty")
+        self.con.commit()
+        self.assertEqual(resolved(), (3, "route"))
+        self.con.execute("DELETE FROM destination_overrides WHERE destination='CN>AU'")
+        self.con.commit()
+        self.assertEqual(resolved(), (2, "destination"))
+        self.con.execute("DELETE FROM destination_overrides WHERE destination='AU'")
+        self.con.commit()
+        self.assertEqual(resolved(), (1, "default"))
+        self.con.execute("UPDATE parts SET duty_exempt=1 WHERE key='P-DUTY'")
+        self.con.commit()
+        self.assertEqual(resolved(), (0, "exempt"))
+
+    def test_europe_cost_dashboard_is_blank_until_europe_override(self):
+        self.con.execute("INSERT INTO parts(key,part_number,exw_cny,web_rrp_aud) VALUES('P-EU','P-EU',100,200)")
+        self.con.commit()
+        result = ab.evaluate_cost_product(self.con, "P-EU", "part", "EU")
+        row = next(row for row in ab.cost_dashboard_rows(self.con, "part", "EU") if row["code"] == "P-EU")
+        self.assertTrue(result["unpriced"])
+        self.assertEqual(result["missing_reason"], "Europe rates not set")
+        self.assertIsNone(result["landed_usd"])
+        self.assertIsNone(result["landed_aud"])
+        self.assertIsNone(result["web"]["margin_pct"])
+        self.assertFalse(result["web"]["below_target"])
+        self.assertTrue(row["unpriced"])
+        self.assertIsNone(row["landed_usd"])
+
     def test_cost_workbook_maps_moq_separates_shared_pb_and_routes_assembly_rows(self):
         self.con.execute("""INSERT INTO parts(key,part_number,g_number,description)
                             VALUES('PB-SHARED','PB-SHARED','G-SHARED','Existing shared-PB part')""")
@@ -529,6 +624,53 @@ class AssemblyBuilderTests(unittest.TestCase):
             status, content = self.request(base, "GET", "/api/cost-flow?code=PB-API&scope=part&destination=AU")
         self.assertEqual(status, 200)
         self.assertAlmostEqual(json.loads(content)["result"]["landed_usd"], 20 * 0.1503)
+
+    def test_duty_and_origin_apis_update_costing(self):
+        self.con.execute("""INSERT INTO parts(key,part_number,exw_cny,hs_code)
+                            VALUES('P-API-DUTY','P-API-DUTY',100,'HS-API')""")
+        self.con.commit()
+        headers = {"Content-Type": "application/json", "X-PB-App": "1"}
+        with self.http_server() as base:
+            status, _ = self.request(base, "POST", "/api/hs-duty",
+                                     {"destination": "US", "hs_code": "HS-API", "duty_pct": 8}, headers)
+            self.assertEqual(status, 200)
+            status, _ = self.request(base, "POST", "/api/product-duty",
+                                     {"product_code": "P-API-DUTY", "destination": "US", "duty_pct": 12}, headers)
+            self.assertEqual(status, 200)
+            status, content = self.request(base, "GET",
+                                           "/api/cost-flow?code=P-API-DUTY&scope=part&destination=US")
+            self.assertEqual(status, 200)
+            result = json.loads(content)["result"]
+            self.assertEqual((result["duty_pct"], result["duty_source"]), (12, "product"))
+            status, _ = self.request(base, "POST", "/api/product-duty",
+                                     {"product_code": "P-API-DUTY", "destination": "US", "duty_pct": None},
+                                     headers)
+            self.assertEqual(status, 200)
+            status, content = self.request(base, "GET",
+                                           "/api/cost-flow?code=P-API-DUTY&scope=part&destination=US")
+            self.assertEqual(status, 200)
+            result = json.loads(content)["result"]
+            self.assertEqual((result["duty_pct"], result["duty_source"]), (8, "HS"))
+            self.con.execute("DELETE FROM hs_duty WHERE destination='US' AND hs_code='HS-API'")
+            self.con.commit()
+            status, _ = self.request(base, "POST", "/api/cost-input",
+                                     {"scope": "part", "code": "P-API-DUTY", "field": "origin", "value": "ZA"},
+                                     headers)
+            self.assertEqual(status, 200)
+            status, _ = self.request(base, "POST", "/api/cost-input",
+                                     {"scope": "part", "code": "P-API-DUTY",
+                                      "field": "origin_cost", "value": 100}, headers)
+            self.assertEqual(status, 200)
+            status, _ = self.request(base, "POST", "/api/cost-setting",
+                                     {"destination": "ZA>US", "key": "duty_pct", "value": 10}, headers)
+            self.assertEqual(status, 200)
+            status, content = self.request(base, "GET",
+                                           "/api/cost-flow?code=P-API-DUTY&scope=part&destination=US")
+            self.assertEqual(status, 200)
+            result = json.loads(content)["result"]
+            self.assertEqual((result["duty_pct"], result["duty_source"]), (10, "route"))
+        row = self.con.execute("SELECT origin,origin_cost FROM parts WHERE key='P-API-DUTY'").fetchone()
+        self.assertEqual(tuple(row), ("ZA", 100))
 
     def test_local_supply_is_neither_unpriced_nor_missing_price(self):
         self.con.execute("""INSERT INTO parts(key,part_number,g_number,description,local_supply,web_rrp_aud)
@@ -1030,6 +1172,10 @@ class AssemblyBuilderTests(unittest.TestCase):
         self.assertIn("async function settingsView()", source)
         self.assertIn("data-action=\"save-fx\"", source)
         self.assertIn("onclick=\"addFx()\"", source)
+        self.assertIn("Destination and route overrides", source)
+        self.assertIn("Duty by HS code", source)
+        self.assertIn("data-action=\"hs-duty\"", source)
+        self.assertIn("product-duty-input", source)
 
     def test_bom_check_findings_and_acceptance(self):
         for code in ("ASM-A", "ASM-B", "ASM-C"):
@@ -2098,6 +2244,38 @@ class AssemblyBuilderTests(unittest.TestCase):
         ab.commit_master_workbook(preview["preview_id"], self.con)
         self.assertEqual(self.con.execute(
             "SELECT part_key FROM bom_lines WHERE assembly_code='ASM-NEW'").fetchone()[0], "G-NEW")
+
+    def test_master_round_trip_preserves_origin_paint_and_destination_duties(self):
+        self.con.execute("""INSERT INTO parts(key,part_number,g_number,description,origin,origin_currency,
+                            origin_cost,hs_code) VALUES('G-ORIGIN','PB-ORIGIN','G-ORIGIN','Origin fixture',
+                            'ZA','ZAR',100,'HS-ORIGIN')""")
+        self.con.execute("""INSERT INTO assemblies(code,name,type,origin,origin_currency,origin_cost,
+                            paint_hours,paint_rate_cny,paint_material_cny,paint_tools_cny)
+                            VALUES('ASM-ORIGIN','Assembly fixture','ASSEMBLY','AU','AUD',50,0.25,25,50,0)""")
+        self.con.execute("INSERT INTO hs_duty(destination,hs_code,duty_pct) VALUES('US','HS-ORIGIN',12)")
+        self.con.execute("INSERT INTO product_dest_duty(product_code,destination,duty_pct) "
+                         "VALUES('G-ORIGIN','AU',3)")
+        self.con.commit()
+        path = Path(self.temp.name) / "origin-master.xlsx"
+        path.write_bytes(ab.master_workbook_export(self.con))
+
+        fresh = ab.db(Path(self.temp.name) / "fresh" / "assemblies.db")
+        try:
+            preview = ab.preview_master_workbook(path, fresh)
+            ab.commit_master_workbook(preview["preview_id"], fresh)
+            part = fresh.execute("SELECT origin,origin_currency,origin_cost FROM parts WHERE key='G-ORIGIN'").fetchone()
+            assembly = fresh.execute("""SELECT origin,origin_currency,origin_cost,paint_hours,paint_rate_cny,
+                paint_material_cny,paint_tools_cny FROM assemblies WHERE code='ASM-ORIGIN'""").fetchone()
+            self.assertEqual(tuple(part), ("ZA", "ZAR", 100))
+            self.assertEqual(tuple(assembly), ("AU", "AUD", 50, 0.25, 25, 50, 0))
+            self.assertEqual(fresh.execute(
+                "SELECT duty_pct FROM hs_duty WHERE destination='US' AND hs_code='HS-ORIGIN'").fetchone()[0], 12)
+            self.assertEqual(fresh.execute(
+                "SELECT duty_pct FROM product_dest_duty WHERE product_code='G-ORIGIN' AND destination='AU'"
+            ).fetchone()[0], 3)
+            self.assertEqual(ab.preview_master_workbook(path, fresh)["changes"], [])
+        finally:
+            fresh.close()
 
     def test_master_workbook_settings_export_uses_global_values(self):
         self.con.execute("INSERT OR REPLACE INTO cost_settings(key,value) VALUES('duty_pct','7')")

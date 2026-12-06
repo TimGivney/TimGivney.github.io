@@ -92,7 +92,8 @@ CREATE TABLE IF NOT EXISTS parts (
  labour_hours REAL, packaging_usd REAL, duty_exempt INTEGER DEFAULT 0, web_rrp_aud REAL,
  catalogue_rrp_aud REAL,
  po_value_usd_override REAL, landed_usd_override REAL, landed_checkpoint_usd_override REAL,
- cost_notes TEXT, local_supply INTEGER DEFAULT 0);
+ cost_notes TEXT, local_supply INTEGER DEFAULT 0, origin TEXT DEFAULT 'CN',
+ origin_currency TEXT DEFAULT '', origin_cost REAL);
 CREATE TABLE IF NOT EXISTS part_costs (
  id INTEGER PRIMARY KEY, part_key TEXT, unit_cost REAL, currency TEXT, supplier TEXT,
  moq REAL, date TEXT, source TEXT, note TEXT, quote_date_raw TEXT);
@@ -104,7 +105,9 @@ CREATE TABLE IF NOT EXISTS assemblies (
  reference_landed_usd REAL,
  exw_cny REAL, po_value_usd_override REAL, landed_checkpoint_usd_override REAL,
  duty_exempt INTEGER DEFAULT 0,
- local_supply INTEGER DEFAULT 0);
+ local_supply INTEGER DEFAULT 0, origin TEXT DEFAULT 'CN', origin_currency TEXT DEFAULT '',
+ origin_cost REAL, paint_hours REAL DEFAULT 0, paint_rate_cny REAL DEFAULT 0,
+ paint_material_cny REAL DEFAULT 0, paint_tools_cny REAL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS assembly_other_costs (
  id INTEGER PRIMARY KEY, assembly_code TEXT, name TEXT, amount REAL, currency TEXT DEFAULT 'AUD');
 CREATE TABLE IF NOT EXISTS bom_lines (
@@ -148,6 +151,12 @@ CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS cost_settings (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS destination_overrides (
  destination TEXT NOT NULL, key TEXT NOT NULL, value TEXT, PRIMARY KEY(destination,key));
+CREATE TABLE IF NOT EXISTS hs_duty (
+ destination TEXT NOT NULL, hs_code TEXT NOT NULL, duty_pct REAL NOT NULL,
+ PRIMARY KEY(destination,hs_code));
+CREATE TABLE IF NOT EXISTS product_dest_duty (
+ product_code TEXT NOT NULL, destination TEXT NOT NULL, duty_pct REAL NOT NULL,
+ PRIMARY KEY(product_code,destination));
 CREATE TABLE IF NOT EXISTS fx_usd (
  currency TEXT PRIMARY KEY, usd_per_unit REAL, updated TEXT);
 CREATE TABLE IF NOT EXISTS cost_flows (
@@ -189,7 +198,9 @@ def db(path: str | Path | None = None) -> sqlite3.Connection:
                                   "web_rrp_aud": "REAL", "catalogue_rrp_aud": "REAL",
                                   "po_value_usd_override": "REAL",
                                   "landed_usd_override": "REAL", "landed_checkpoint_usd_override": "REAL",
-                                  "cost_notes": "TEXT", "local_supply": "INTEGER DEFAULT 0"},
+                                  "cost_notes": "TEXT", "local_supply": "INTEGER DEFAULT 0",
+                                  "origin": "TEXT DEFAULT 'CN'", "origin_currency": "TEXT DEFAULT ''",
+                                  "origin_cost": "REAL"},
                         "part_costs": {"quote_date_raw": "TEXT"},
                         "assemblies": {"labour_hours": "REAL DEFAULT 0", "labour_rate": "REAL DEFAULT 0",
                                        "labour_currency": "TEXT DEFAULT 'AUD'", "active": "INTEGER DEFAULT 1",
@@ -198,7 +209,11 @@ def db(path: str | Path | None = None) -> sqlite3.Connection:
                                        "reference_landed_usd": "REAL",
                                        "exw_cny": "REAL", "po_value_usd_override": "REAL",
                                        "landed_checkpoint_usd_override": "REAL", "duty_exempt": "INTEGER DEFAULT 0",
-                                       "local_supply": "INTEGER DEFAULT 0"},
+                                       "local_supply": "INTEGER DEFAULT 0",
+                                       "origin": "TEXT DEFAULT 'CN'", "origin_currency": "TEXT DEFAULT ''",
+                                       "origin_cost": "REAL", "paint_hours": "REAL DEFAULT 0",
+                                       "paint_rate_cny": "REAL DEFAULT 0", "paint_material_cny": "REAL DEFAULT 0",
+                                       "paint_tools_cny": "REAL DEFAULT 0"},
                         "bom_lines": {"section": "TEXT DEFAULT 'BUILD'", "notes": "TEXT", "sort": "INTEGER DEFAULT 0"},
                         "destinations": {"fx_buffer_pct": "REAL DEFAULT 0", "target_margin_pct": "REAL DEFAULT 0"},
                         "issues": {"drawing_file_id": "INTEGER", "drawing_sha256": "TEXT",
@@ -504,7 +519,8 @@ def default_cost_flow(scope: str) -> list[dict]:
         ]
     if scope == "assembly":
         return [
-            _block("exw", "EXW CNY"), _block("markup", "Internal markup", {"setting": "internal_markup_pct"}),
+            _block("exw", "EXW CNY"), _block("paint", "Paint"),
+            _block("markup", "Internal markup", {"setting": "internal_markup_pct"}),
             _block("fx", "Convert CNY to USD", {"from": "CNY"}), _block("labour", "Labour"),
             _block("packaging", "Packaging"), _block("checkpoint", "PO value", {"name": "PO value"}),
             _block("freight_kg", "Freight by weight"), _block("checkpoint", "Landed", {"name": "Landed"}),
@@ -515,6 +531,7 @@ def default_cost_flow(scope: str) -> list[dict]:
         ]
     return [
         _block("children", "Assembly contents", {"checkpoint": "PO value"}),
+        _block("paint", "Paint"),
         _block("labour", "Labour"), _block("packaging", "Packaging"),
         _block("checkpoint", "PO value", {"name": "PO value"}),
         _block("freight_kg", "Freight by weight"), _block("checkpoint", "Landed", {"name": "Landed"}),
@@ -532,6 +549,7 @@ def seed_cost_defaults(con: sqlite3.Connection) -> None:
     if not con.execute("SELECT 1 FROM fx_usd LIMIT 1").fetchone():
         con.executemany("INSERT INTO fx_usd(currency,usd_per_unit,updated) VALUES(?,?,?)",
                         [(currency, rate, now()) for currency, rate in COST_FX_DEFAULTS.items()])
+    con.execute("INSERT OR IGNORE INTO destination_overrides(destination,key,value) VALUES('US','duty_pct','48')")
     legacy_assembly_shape = [(block["type"], block["label"], block.get("params", {}))
                              for block in default_cost_flow("assembly_bom")]
     for destination in ("AU", "US", "EU"):
@@ -554,14 +572,38 @@ def seed_cost_defaults(con: sqlite3.Connection) -> None:
         else:
             con.execute("INSERT INTO cost_flows(scope,destination,blocks_json,updated) VALUES(?,?,?,?)",
                         ("assembly", destination, json.dumps(default_cost_flow("assembly")), now()))
+        for scope in ("assembly", "assembly_bom"):
+            flow = con.execute("SELECT blocks_json FROM cost_flows WHERE scope=? AND destination=?",
+                               (scope, destination)).fetchone()
+            if not flow:
+                continue
+            try:
+                existing = json.loads(flow["blocks_json"])
+                existing_shape = [(block["type"], block["label"], block.get("params", {})) for block in existing]
+            except (TypeError, ValueError, KeyError):
+                continue
+            current_default = default_cost_flow(scope)
+            legacy_default = [block for block in current_default if block["type"] != "paint"]
+            legacy_shape = [(block["type"], block["label"], block.get("params", {})) for block in legacy_default]
+            if existing_shape == legacy_shape:
+                con.execute("UPDATE cost_flows SET blocks_json=?,updated=? WHERE scope=? AND destination=?",
+                            (json.dumps(current_default), now(), scope, destination))
 
 
-def cost_settings(con: sqlite3.Connection, destination: str = "AU") -> dict:
+def cost_settings(con: sqlite3.Connection, destination: str = "AU", origin: str = "CN") -> dict:
+    destination = clean(destination).upper() or "AU"
+    origin = clean(origin).upper() or "CN"
     settings = dict(COST_SETTINGS_DEFAULTS)
     settings.update({row["key"]: row["value"] for row in con.execute("SELECT key,value FROM cost_settings")})
-    overrides = {row["key"]: row["value"] for row in con.execute(
+    destination_overrides = {row["key"]: row["value"] for row in con.execute(
         "SELECT key,value FROM destination_overrides WHERE destination=?", (destination,))}
-    settings.update(overrides)
+    route_overrides = {row["key"]: row["value"] for row in con.execute(
+        "SELECT key,value FROM destination_overrides WHERE destination=?", (f"{origin}>{destination}",))}
+    settings.update(destination_overrides)
+    settings.update(route_overrides)
+    if origin != "CN" and "internal_markup_pct" not in destination_overrides and \
+            "internal_markup_pct" not in route_overrides:
+        settings["internal_markup_pct"] = 0
     return {key: number(value, value) if key != "approver_initials" else clean(value)
             for key, value in settings.items()}
 
@@ -575,6 +617,28 @@ def get_cost_flow(con: sqlite3.Connection, scope: str, destination: str) -> list
 def _cost_fx(con: sqlite3.Connection) -> dict[str, float]:
     return {row["currency"]: float(row["usd_per_unit"] or 0)
             for row in con.execute("SELECT currency,usd_per_unit FROM fx_usd")}
+
+
+def resolve_cost_duty(con: sqlite3.Connection, product_code: str, destination: str, origin: str,
+                      hs_code: str, duty_exempt: bool = False) -> tuple[float, str]:
+    if duty_exempt:
+        return 0.0, "exempt"
+    row = con.execute("SELECT duty_pct FROM product_dest_duty WHERE product_code=? AND destination=?",
+                      (product_code, destination)).fetchone()
+    if row:
+        return float(row["duty_pct"]), "product"
+    row = con.execute("SELECT duty_pct FROM hs_duty WHERE destination=? AND hs_code=?",
+                      (destination, clean(hs_code))).fetchone()
+    if row:
+        return float(row["duty_pct"]), "HS"
+    for key, source in ((f"{origin}>{destination}", "route"), (destination, "destination")):
+        row = con.execute("SELECT value FROM destination_overrides WHERE destination=? AND key='duty_pct'",
+                          (key,)).fetchone()
+        if row:
+            return float(number(row["value"], COST_SETTINGS_DEFAULTS["duty_pct"])), source
+    row = con.execute("SELECT value FROM cost_settings WHERE key='duty_pct'").fetchone()
+    return float(number(row["value"], COST_SETTINGS_DEFAULTS["duty_pct"]) if row else
+                 COST_SETTINGS_DEFAULTS["duty_pct"]), "default"
 
 
 def evaluate_cost_product(con: sqlite3.Connection, code: str, scope: str = "part",
@@ -615,14 +679,20 @@ def evaluate_cost_product(con: sqlite3.Connection, code: str, scope: str = "part
         cache[cache_key] = result
         return result
 
-    settings = cost_settings(con, destination)
+    origin = clean(product.get("origin")).upper() or "CN"
+    origin_currency = "CNY" if origin == "CN" else clean(product.get("origin_currency")).upper()
+    settings = cost_settings(con, destination, origin)
     fx = _cost_fx(con)
     blocks = get_cost_flow(con, scope, destination)
     running = 0.0
     running_currency = "USD"
     checkpoints: dict[str, float] = {}
     results, missing = [], []
-    has_exw = product.get("exw_cny") is not None if scope in ("part", "assembly") else True
+    has_exw = (product.get("exw_cny") is not None if origin == "CN" else
+               product.get("origin_cost") is not None and bool(origin_currency)) \
+        if scope in ("part", "assembly") else True
+    duty_pct, duty_source = resolve_cost_duty(
+        con, code, destination, origin, clean(product.get("hs_code")), bool(product.get("duty_exempt")))
     override_scope = scope if scope in ("part", "kit") else "assembly"
     override_choices = {row["checkpoint"]: bool(row["use_calculated"])
                         for row in con.execute("""SELECT checkpoint,use_calculated FROM cost_override_choices
@@ -640,10 +710,13 @@ def evaluate_cost_product(con: sqlite3.Connection, code: str, scope: str = "part
         fx_multiplier = None
         if item.get("enabled", True):
             if kind == "exw":
-                if product.get("exw_cny") is None:
+                exw_value = number(product.get("exw_cny")) if origin == "CN" else number(product.get("origin_cost"))
+                if exw_value is None:
                     has_exw = False
-                running = float(product.get("exw_cny") or 0)
-                running_currency = "CNY"
+                    if origin != "CN" and not origin_currency:
+                        missing.append("no origin currency")
+                running = float(exw_value or 0)
+                running_currency = origin_currency or "USD"
             elif kind == "markup":
                 markup_override = number(product.get("markup_cny_override"))
                 if markup_override is not None and running_currency == "CNY":
@@ -654,9 +727,12 @@ def evaluate_cost_product(con: sqlite3.Connection, code: str, scope: str = "part
                 else:
                     running *= 1 + setting_value(params.get("setting", "internal_markup_pct")) / 100
             elif kind == "fx":
-                currency = clean(params.get("from")).upper()
+                currency = "CNY" if origin == "CN" else origin_currency
                 rate = fx.get(currency)
-                if not rate:
+                if not currency:
+                    missing.append("no origin currency")
+                    running = 0.0
+                elif not rate:
                     missing.append(f"no FX rate for {currency}")
                     running = 0.0
                 else:
@@ -713,9 +789,8 @@ def evaluate_cost_product(con: sqlite3.Connection, code: str, scope: str = "part
                 else:
                     running += calculated
             elif kind == "pct_of":
-                pct = setting_value(params.get("setting", ""))
-                if params.get("setting") == "duty_pct" and int(product.get("duty_exempt") or 0):
-                    pct = 0
+                pct = duty_pct if params.get("setting") == "duty_pct" else \
+                    setting_value(params.get("setting", ""))
                 running += checkpoints.get(params.get("of", ""), 0) * pct / 100
             elif kind == "checkpoint":
                 name = clean(params.get("name") or item.get("label"))
@@ -772,6 +847,19 @@ def evaluate_cost_product(con: sqlite3.Connection, code: str, scope: str = "part
                             running += qty * amount
                     if scope == "kit":
                         checkpoints["Kit contents"] = running
+            elif kind == "paint":
+                paint_cny = ((number(product.get("paint_hours"), 0) or 0) *
+                             (number(product.get("paint_rate_cny"), 0) or 0) +
+                             (number(product.get("paint_material_cny"), 0) or 0) +
+                             (number(product.get("paint_tools_cny"), 0) or 0))
+                if running_currency == "CNY":
+                    running += paint_cny
+                else:
+                    rate = fx.get("CNY")
+                    if paint_cny and not rate:
+                        missing.append("no FX rate for CNY")
+                    else:
+                        running += paint_cny * (1 + setting_value("internal_markup_pct") / 100) * (rate or 0)
             elif kind == "kit_labour":
                 rate = fx.get("CNY")
                 amount = number(product.get("labour_cny"), 0) or 0
@@ -804,9 +892,13 @@ def evaluate_cost_product(con: sqlite3.Connection, code: str, scope: str = "part
                         "currency_after": running_currency, "value_after": running,
                         "fx_multiplier": fx_multiplier, "override": override_info})
 
-    local_supply = bool(product.get("local_supply"))
+    local_supply = bool(product.get("local_supply")) or origin == destination
+    europe_rates_unset = destination == "EU" and not con.execute(
+        "SELECT 1 FROM destination_overrides WHERE destination='EU' LIMIT 1").fetchone()
     if scope in ("part", "assembly") and not has_exw and not local_supply:
-        missing.append("no EXW CNY cost")
+        missing.append("no EXW CNY cost" if origin == "CN" else "no origin cost")
+    if europe_rates_unset and not local_supply:
+        missing.append("Europe rates not set")
     total_usd = checkpoints.get("Total landed")
     calculated_total_usd = next((block["override"]["calculated_value"] for block in results
                                  if (block.get("override") or {}).get("checkpoint") == "Total landed"),
@@ -842,6 +934,8 @@ def evaluate_cost_product(con: sqlite3.Connection, code: str, scope: str = "part
         landed_aud = None
         if not reference_margin_active:
             margin_cost_aud = None
+    if europe_rates_unset and not local_supply:
+        total_usd = landed_aud = margin_cost_aud = None
 
     def sell_price(price, cost_aud=None):
         cost_aud = landed_aud if cost_aud is None else cost_aud
@@ -890,6 +984,8 @@ def evaluate_cost_product(con: sqlite3.Connection, code: str, scope: str = "part
               "kit_labour_delta_usd": (total_usd - checkpoints.get("Kit contents"))
               if scope == "kit" and total_usd is not None and checkpoints.get("Kit contents") is not None else None,
               "target_margin_pct": settings_target, "unpriced": unpriced, "local_supply": local_supply,
+              "origin": origin, "origin_currency": origin_currency, "duty_pct": duty_pct,
+              "duty_source": duty_source, "europe_rates_unset": bool(europe_rates_unset),
               "missing_reason": missing_reason, "missing": list(dict.fromkeys(missing)),
               "reference_landed_usd": product.get("reference_landed_usd"),
               "fallback_from_bom": False, "calculated_scope": scope}
@@ -2411,6 +2507,13 @@ def master_workbook_export(con: sqlite3.Connection) -> bytes:
     add_sheet("Destinations", ["Destination", "Key", "Value"],
               [[row["destination"], row["key"], row["value"]] for row in con.execute(
                   "SELECT destination,key,value FROM destination_overrides ORDER BY destination,key")])
+    add_sheet("HS Duty", ["Destination", "HS Code", "Duty %"],
+              [[row["destination"], row["hs_code"], row["duty_pct"]] for row in con.execute(
+                  "SELECT destination,hs_code,duty_pct FROM hs_duty ORDER BY destination,hs_code")])
+    add_sheet("Product Duty", ["Product Code", "Destination", "Duty %"],
+              [[row["product_code"], row["destination"], row["duty_pct"]] for row in con.execute(
+                  "SELECT product_code,destination,duty_pct FROM product_dest_duty "
+                  "ORDER BY product_code,destination")])
 
     part_headers = [
         "Part Key", "Part Number", "G-Number", "Description", "Material", "Classification", "Supplier Type",
@@ -2418,6 +2521,7 @@ def master_workbook_export(con: sqlite3.Connection) -> bytes:
         "EXW CNY", "Tool CNY", "Tool USD override", "Tool per-unit override USD", "MOQ", "Labour hrs",
         "Markup override CNY", "EXW override USD", "Freight override USD", "Packaging USD", "Duty exempt (Y/N)",
         "Local supply (Y/N)",
+        "Origin", "Origin Currency", "Origin Cost",
         "Sheet RRP AUD", "Catalogue RRP AUD", "PO override USD", "Landed checkpoint override USD", "Landed override USD",
         "Cost notes", "Image file", "PO value USD", "Total landed USD", "Landed AUD", "RRP USD",
         "Margin %", "Used in",
@@ -2444,6 +2548,7 @@ def master_workbook_export(con: sqlite3.Connection) -> bytes:
             record.get("labour_hours"), record.get("markup_cny_override"), record.get("exw_usd_override"),
             record.get("freight_usd_override"), record.get("packaging_usd"),
             "Y" if record.get("duty_exempt") else "N", "Y" if record.get("local_supply") else "N",
+            record.get("origin") or "CN", record.get("origin_currency") or "", record.get("origin_cost"),
             record.get("web_rrp_aud"), record.get("catalogue_rrp_aud"),
             record.get("po_value_usd_override"), record.get("landed_checkpoint_usd_override"),
             record.get("landed_usd_override"), record.get("cost_notes"), image["filename"] if image else None,
@@ -2464,6 +2569,8 @@ def master_workbook_export(con: sqlite3.Connection) -> bytes:
         "Your landed USD",
         "PO override USD", "Landed checkpoint override USD", "Local supply (Y/N)", "China price USD", "BOM roll-up USD",
         "Landed AUD", "Margin %", "Gap vs your figure %", "Duty exempt (Y/N)",
+        "Origin", "Origin Currency", "Origin Cost", "Paint Hours", "Paint Rate CNY",
+        "Paint Material CNY", "Paint Tools CNY",
     ]
     assembly_calc = {"China price USD", "BOM roll-up USD", "Landed AUD", "Margin %", "Gap vs your figure %"}
     assembly_rows = []
@@ -2489,6 +2596,9 @@ def master_workbook_export(con: sqlite3.Connection) -> bytes:
             result.get("po_value_usd"), rollup.get("landed_usd"), result.get("landed_aud"),
             (result.get("web") or {}).get("margin_pct"), result.get("gap_pct"),
             "Y" if record.get("duty_exempt") else "N",
+            record.get("origin") or "CN", record.get("origin_currency") or "", record.get("origin_cost"),
+            record.get("paint_hours") or 0, record.get("paint_rate_cny") or 0,
+            record.get("paint_material_cny") or 0, record.get("paint_tools_cny") or 0,
         ])
     add_sheet("Assemblies", assembly_headers, assembly_rows, assembly_calc)
 
@@ -2606,11 +2716,13 @@ def parse_master_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
     def present(headers, aliases):
         return {field for field, names in aliases.items() if any(name in headers for name in names)}
 
-    parsed = {"parts": [], "assemblies": [], "bom": [], "settings": {}, "fx": [], "destinations": []}
+    parsed = {"parts": [], "assemblies": [], "bom": [], "settings": {}, "fx": [], "destinations": [],
+              "hs_duty": [], "product_dest_duty": []}
     try:
         headers, rows = table("Parts")
         part_aliases = {
         "part_number": ("part number",), "g_number": ("g-number", "g number"),
+            "origin": ("origin",), "origin_currency": ("origin currency",), "origin_cost": ("origin cost",),
             "description": ("description",), "material": ("material",),
             "classification": ("classification",), "supplier_type": ("supplier type",),
             "supplier": ("supplier",), "suggested_code": ("suggested code",),
@@ -2641,6 +2753,9 @@ def parse_master_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
             unit_cost = number(value(row, headers, "unit cost"))
             part = {
                 "key": key, "part_number": part_number, "g_number": g_number,
+                "origin": clean(value(row, headers, "origin")).upper() or "CN",
+                "origin_currency": clean(value(row, headers, "origin currency")).upper(),
+                "origin_cost": number(value(row, headers, "origin cost")),
                 "description": clean(value(row, headers, "description")),
                 "material": clean(value(row, headers, "material")),
                 "classification": clean(value(row, headers, "classification")),
@@ -2690,6 +2805,9 @@ def parse_master_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
             "landed_checkpoint_usd_override": ("landed checkpoint override usd",),
             "local_supply": ("local supply (y/n)", "local supply"),
             "duty_exempt": ("duty exempt (y/n)", "duty exempt"),
+            "origin": ("origin",), "origin_currency": ("origin currency",), "origin_cost": ("origin cost",),
+            "paint_hours": ("paint hours",), "paint_rate_cny": ("paint rate cny",),
+            "paint_material_cny": ("paint material cny",), "paint_tools_cny": ("paint tools cny",),
         }
         assembly_fields_present = present(headers, assembly_aliases)
         for row in rows:
@@ -2714,6 +2832,13 @@ def parse_master_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
                 "landed_checkpoint_usd_override": number(value(row, headers, "landed checkpoint override usd")),
                 "local_supply": yes(value(row, headers, "local supply (y/n)", "local supply")),
                 "duty_exempt": yes(value(row, headers, "duty exempt (y/n)", "duty exempt")),
+                "origin": clean(value(row, headers, "origin")).upper() or "CN",
+                "origin_currency": clean(value(row, headers, "origin currency")).upper(),
+                "origin_cost": number(value(row, headers, "origin cost")),
+                "paint_hours": number(value(row, headers, "paint hours"), 0) or 0,
+                "paint_rate_cny": number(value(row, headers, "paint rate cny"), 0) or 0,
+                "paint_material_cny": number(value(row, headers, "paint material cny"), 0) or 0,
+                "paint_tools_cny": number(value(row, headers, "paint tools cny"), 0) or 0,
                 "_provided_fields": assembly_fields_present,
             })
 
@@ -2776,6 +2901,18 @@ def parse_master_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
                                    "value": value(row, headers, "value")}
                                   for row in rows if clean(value(row, headers, "destination")) and
                                   clean(value(row, headers, "key"))]
+        headers, rows = table("HS Duty")
+        parsed["hs_duty"] = [{"destination": clean(value(row, headers, "destination")).upper(),
+                              "hs_code": clean(value(row, headers, "hs code")),
+                              "duty_pct": number(value(row, headers, "duty %"))}
+                             for row in rows if clean(value(row, headers, "destination")) and
+                             clean(value(row, headers, "hs code"))]
+        headers, rows = table("Product Duty")
+        parsed["product_dest_duty"] = [{"product_code": clean(value(row, headers, "product code")),
+                                        "destination": clean(value(row, headers, "destination")).upper(),
+                                        "duty_pct": number(value(row, headers, "duty %"))}
+                                       for row in rows if clean(value(row, headers, "product code")) and
+                                       clean(value(row, headers, "destination"))]
     finally:
         workbook.close()
     return parsed
@@ -2849,12 +2986,25 @@ def preview_master_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
         if clean(old["value"] if old else "") != clean(item["value"]):
             changes.append({"table": "destination_overrides",
                             "key": f'{item["destination"]}:{item["key"]}', "changes": [{"field": "value"}]})
+    for item in parsed.get("hs_duty", []):
+        old = con.execute("SELECT duty_pct FROM hs_duty WHERE destination=? AND hs_code=?",
+                          (item["destination"], item["hs_code"])).fetchone()
+        if number(old["duty_pct"] if old else None) != number(item["duty_pct"]):
+            changes.append({"table": "hs_duty", "key": f'{item["destination"]}:{item["hs_code"]}',
+                            "changes": [{"field": "duty_pct"}]})
+    for item in parsed.get("product_dest_duty", []):
+        old = con.execute("SELECT duty_pct FROM product_dest_duty WHERE product_code=? AND destination=?",
+                          (item["product_code"], item["destination"])).fetchone()
+        if number(old["duty_pct"] if old else None) != number(item["duty_pct"]):
+            changes.append({"table": "product_dest_duty",
+                            "key": f'{item["product_code"]}:{item["destination"]}',
+                            "changes": [{"field": "duty_pct"}]})
     preview_id = uuid.uuid4().hex
     PREVIEWS[preview_id] = {"path": str(path), "parsed": parsed, "mode": "master_data",
                             "changes": changes}
     by_table = {table: sum(1 for row in changes if row["table"] == table)
                 for table in ("parts", "part_costs", "assemblies", "bom_lines", "cost_settings", "fx_usd",
-                              "destination_overrides")}
+                              "destination_overrides", "hs_duty", "product_dest_duty")}
     return {"preview_id": preview_id, "mode": "master_data", "filename": Path(path).name,
             "changes": changes, "counts": {**by_table, "changed": sum(len(row["changes"]) for row in changes)}}
 
@@ -2893,7 +3043,8 @@ def commit_master_workbook(preview_id: str, con: sqlite3.Connection) -> dict:
                            "exw_cny", "labour_hours", "labour_cny", "packaging_usd", "web_rrp_aud",
                            "catalogue_rrp_aud",
                            "reference_landed_usd", "po_value_usd_override", "landed_checkpoint_usd_override",
-                           "duty_exempt", "local_supply")
+                           "duty_exempt", "local_supply", "origin", "origin_currency", "origin_cost",
+                           "paint_hours", "paint_rate_cny", "paint_material_cny", "paint_tools_cny")
         for assembly in parsed["assemblies"]:
             existing = con.execute("SELECT code FROM assemblies WHERE code=?", (assembly["code"],)).fetchone()
             provided_fields = assembly.get("_provided_fields", set(assembly_fields))
@@ -2939,6 +3090,16 @@ def commit_master_workbook(preview_id: str, con: sqlite3.Connection) -> dict:
             con.execute("""INSERT INTO destination_overrides(destination,key,value) VALUES(?,?,?)
                 ON CONFLICT(destination,key) DO UPDATE SET value=excluded.value""",
                 (item["destination"], item["key"], str(item["value"])))
+        for item in parsed.get("hs_duty", []):
+            if item["duty_pct"] is not None:
+                con.execute("""INSERT INTO hs_duty(destination,hs_code,duty_pct) VALUES(?,?,?)
+                    ON CONFLICT(destination,hs_code) DO UPDATE SET duty_pct=excluded.duty_pct""",
+                    (item["destination"], item["hs_code"], item["duty_pct"]))
+        for item in parsed.get("product_dest_duty", []):
+            if item["duty_pct"] is not None:
+                con.execute("""INSERT INTO product_dest_duty(product_code,destination,duty_pct) VALUES(?,?,?)
+                    ON CONFLICT(product_code,destination) DO UPDATE SET duty_pct=excluded.duty_pct""",
+                    (item["product_code"], item["destination"], item["duty_pct"]))
         con.execute("RELEASE master_workbook_import")
         con.commit()
     except Exception:
@@ -4574,14 +4735,15 @@ def cost_dashboard_rows(con: sqlite3.Connection, kind: str, destination: str,
     if kind == "part":
         products = dict_rows(con.execute(
             """SELECT key AS code,part_number,g_number,description,classification,supplier,exw_cny,web_rrp_aud,
-                      local_supply FROM parts
+                      local_supply,origin,origin_currency FROM parts
                WHERE upper(key) NOT LIKE 'ASM-%' AND upper(key) NOT LIKE 'KIT-%' ORDER BY key"""))
         scope = "part"
     else:
         type_filter = "type='KIT'" if kind == "kit" else "type='ASSEMBLY'"
         products = dict_rows(con.execute(
             f"""SELECT code,name,type AS classification,'' AS supplier,exw_cny,reference_landed_usd,
-                web_rrp_aud,local_supply,(SELECT COUNT(*) FROM bom_lines b WHERE b.assembly_code=assemblies.code) line_count
+                web_rrp_aud,local_supply,origin,origin_currency,
+                (SELECT COUNT(*) FROM bom_lines b WHERE b.assembly_code=assemblies.code) line_count
                 FROM assemblies WHERE {type_filter} ORDER BY code"""))
         scope = kind
     issue_counts_by_code = defaultdict(Counter)
@@ -4631,6 +4793,10 @@ def cost_dashboard_rows(con: sqlite3.Connection, kind: str, destination: str,
                      "tier2_margin_pct": (result.get("tier2") or {}).get("margin_pct"),
                      "below_target": below, "unpriced": bool(result.get("unpriced")),
                      "local_supply": bool(result.get("local_supply")),
+                     "origin": result.get("origin") or product.get("origin") or "CN",
+                     "origin_currency": result.get("origin_currency") or product.get("origin_currency") or "",
+                     "duty_pct": result.get("duty_pct"),
+                     "duty_source": result.get("duty_source") or "default",
                      "missing_reason": result.get("missing_reason") or "",
                      "contributions": contributions, "image_code": product["code"],
                      "has_image": product_image_available(con, product["code"]),
@@ -4784,7 +4950,10 @@ async function partDetail(key){const d=await api('part/'+encodeURIComponent(key)
 async function addPartCost(key){await api('part-cost',json('POST',{part_key:key,unit_cost:Number($('#pcost').value),currency:$('#pcur').value,supplier:$('#psupplier').value,date:$('#pdate').value,moq:$('#pmoq').value}));partDetail(key)}
 async function deletePartCost(id,key){await api('part-cost/'+id+'/delete',json('POST',{}));partDetail(key)}
 async function costingView(){const d=await api('costing'),code=window.costAssembly||d.assemblies[0]?.code||'',destId=Number(window.costDestination||d.destinations[0]?.id),assignment=d.assembly_dest.find(x=>x.assembly_code===code&&x.dest_id===destId)||{};$('#app').innerHTML=`<h2>COSTING</h2><div class="toolbar"><label>Assembly <select class="field" data-action="cost-assembly">${d.assemblies.map(a=>`<option value="${esc(a.code)}" ${a.code===code?'selected':''}>${esc(a.code)}</option>`).join('')}</select></label><label>Destination <select id="cost-destination" class="field" data-action="cost-destination">${d.destinations.map(x=>`<option value="${x.id}" ${x.id===destId?'selected':''}>${esc(x.name)}</option>`).join('')}</select></label><label>Units per shipment <input id="units" class="field sm" type="number" value="1"></label><label><input id="order-units" type="checkbox"> Use current order quantity</label><button data-action="calculate-landed" data-code="${esc(code)}">Calculate assembly</button><button data-action="cost-order">Cost current order</button></div><div class="toolbar"><label>Duty override % <input id="duty-override" class="field sm" value="${esc(assignment.duty_pct_override??'')}"></label><label>HS code <input id="hs-code" class="field sm" value="${esc(assignment.hs_code||'')}"></label><label>Current sell price AUD <input id="sell-price" class="field sm" value="${esc(assignment.current_sell_price??'')}"></label><button data-action="save-assembly-dest" data-code="${esc(code)}">Save assembly destination</button></div><div id="costresult"></div><div class="split"><div class="card"><h3>FX rates to AUD</h3><button onclick="addFx()">Add currency</button>${d.fx.map(f=>`<p>${esc(f.currency)} <input class="field sm" type="number" step="0.0001" value="${f.rate_to_aud}" ${f.currency==='AUD'?'disabled':''} data-action="save-fx" data-currency="${esc(f.currency)}"></p>`).join('')}</div><div class="card"><h3>Destinations</h3>${d.destinations.map(x=>`<details><summary>${esc(x.name)} — ${esc(x.currency)}</summary>${Object.keys(x).filter(k=>k!=='id').map(k=>`<label>${esc(k)} <input class="field sm" value="${esc(x[k]??'')}" data-action="save-dest" data-id="${x.id}" data-field="${esc(k)}"></label><br>`).join('')}</details>`).join('')}<button onclick="addDestination()">Add destination</button></div></div>`}
-async function settingsView(){const d=await api('costing');$('#app').innerHTML=`<h2>SETTINGS</h2><div class="card"><h3>Purchasing FX (per AUD)</h3><p class="muted">Rates used to convert supplier costs into AUD for purchasing estimates.</p>${d.fx.map(f=>`<label class="toolbar"><b>${esc(f.currency)}</b><input class="field sm" type="number" step="0.0001" value="${esc(f.rate_to_aud)}" ${f.currency==='AUD'?'disabled':''} data-action="save-fx" data-currency="${esc(f.currency)}"></label>`).join('')}<button onclick="addFx()">Add currency</button></div>`}
+async function settingsView(){const d=await api('costing'),keys=['duty_pct','internal_markup_pct','fx_buffer_pct','hedge_pct'],destinations=['AU','US','EU'],euSet=d.destination_overrides.some(row=>row.destination==='EU');$('#app').innerHTML=`<h2>SETTINGS</h2><div class="card"><h3>Purchasing FX (per AUD)</h3><p class="muted">Rates used to convert supplier costs into AUD for purchasing estimates.</p>${d.fx.map(f=>`<label class="toolbar"><b>${esc(f.currency)}</b><input class="field sm" type="number" step="0.0001" value="${esc(f.rate_to_aud)}" ${f.currency==='AUD'?'disabled':''} data-action="save-fx" data-currency="${esc(f.currency)}"></label>`).join('')}<button onclick="addFx()">Add currency</button></div><div class="card"><h3>Destination and route overrides</h3><p class="muted">Enter a destination (US) or origin route (ZA&gt;US). ${euSet?'':'Europe rates not set.'}</p>${d.destination_overrides.map(row=>`<label class="toolbar"><b>${esc(row.destination)}</b><span>${esc(row.key)}</span><input class="field sm" type="number" step="0.01" data-action="destination-override" data-destination="${esc(row.destination)}" data-key="${esc(row.key)}" value="${esc(row.value)}"></label>`).join('')}<div class="toolbar"><input class="field" id="override-destination" placeholder="US or ZA&gt;US"><select class="field" id="override-key">${keys.map(key=>`<option value="${key}">${key}</option>`).join('')}</select><input class="field sm" id="override-value" type="number" step="0.01" placeholder="Value"><button onclick="addDestinationOverride()">Add override</button></div></div><div class="card"><h3>Duty by HS code</h3><p class="muted">HS-code duty overrides apply after per-product duty and before route/destination rates.</p>${d.hs_duty.map(row=>`<label class="toolbar"><b>${esc(row.destination)}</b><span>${esc(row.hs_code)}</span><input class="field sm" type="number" step="0.01" min="0" data-action="hs-duty" data-destination="${esc(row.destination)}" data-hs-code="${esc(row.hs_code)}" value="${esc(row.duty_pct)}"></label>`).join('')}<div class="toolbar"><select class="field" id="hs-duty-destination">${destinations.map(value=>`<option>${value}</option>`).join('')}</select><input class="field" id="hs-duty-code" placeholder="HS code"><input class="field sm" id="hs-duty-rate" type="number" step="0.01" min="0" placeholder="Duty %"><button onclick="addHsDuty()">Add HS duty</button></div></div>`}
+async function addDestinationOverride(){const destination=$('#override-destination').value.trim(),key=$('#override-key').value,value=$('#override-value').value;if(!destination||value==='')return;await api('cost-setting',json('POST',{destination,key,value}));settingsView()}
+async function addHsDuty(){const destination=$('#hs-duty-destination').value,hs_code=$('#hs-duty-code').value.trim(),duty_pct=$('#hs-duty-rate').value;if(!hs_code||duty_pct==='')return;await api('hs-duty',json('POST',{destination,hs_code,duty_pct}));settingsView()}
+document.addEventListener('change',event=>{const el=event.target;if(el.dataset.action==='destination-override'){event.stopImmediatePropagation();api('cost-setting',json('POST',{destination:el.dataset.destination,key:el.dataset.key,value:el.value})).then(settingsView).catch(error)}else if(el.dataset.action==='hs-duty'){event.stopImmediatePropagation();api('hs-duty',json('POST',{destination:el.dataset.destination,hs_code:el.dataset.hsCode,duty_pct:el.value})).then(settingsView).catch(error)}},true);
 async function showLanded(code){const d=await api('costing/'+encodeURIComponent(code)+'?units='+($('#units')?.value||1)+'&destination='+$('#cost-destination').value);showCostResult(`Landed cost · ${code}`,d)}
 async function showOrderCost(){const units=$('#order-units').checked?Object.values(order).reduce((a,b)=>a+Number(b),0):Number($('#units').value);const query=new URLSearchParams({order:JSON.stringify(order),units,destination:$('#cost-destination').value});const d=await api('costing/order?'+query.toString());showCostResult('Current order landed cost',d)}
 async function saveAssemblyDest(code){await api('assembly-dest',json('POST',{assembly_code:code,dest_id:Number($('#cost-destination').value),duty_pct_override:$('#duty-override').value===''?null:Number($('#duty-override').value),hs_code:$('#hs-code').value,current_sell_price:$('#sell-price').value===''?null:Number($('#sell-price').value)}))}
@@ -4993,6 +5162,11 @@ document.addEventListener('input',event=>{const el=event.target;if(el.id==='cost
 document.addEventListener('change',event=>{const el=event.target;if(el.matches('[data-action="cost-use-calculated"]'))api('cost-override',json('POST',{code:window.costCode,scope:window.costFlowScope,checkpoint:el.dataset.checkpoint,use_calculated:el.checked})).then(costingView).catch(error);else if(el.matches('[data-action="cost-product-input"]')){const scope=window.costFlowScope==='assembly_bom'?'assembly':window.costFlowScope;api('cost-input',json('POST',{scope,code:window.costCode,field:el.dataset.field,value:el.value})).then(costingView).catch(error)}else if(el.matches('[data-action="review-show-info"]')){window.reviewShowInfo=el.checked;window.reviewIndex=0;bomCheckView()}else if(el.matches('[data-action="review-show-accepted"]')){window.showAccepted=el.checked;bomCheckView()}else if(el.matches('[data-action="review-filter-code"]')){window.checkCode=el.value;bomCheckView()}else if(el.matches('[data-action="review-filter-severity"]')){window.checkSeverity=el.value;bomCheckView()}else if(el.matches('[data-action="set-qty"]'))setQty(el.dataset.code,0,el.value);else if(el.id==='overage'){window.overage=el.value;orderView()}else if(el.id==='order-ref')window.orderRef=el.value;else if(el.id==='order-recipient')window.recipient=el.value});
 document.addEventListener('click',event=>{const el=event.target.closest('[data-action]');if(!el)return;const a=el.dataset.action;if(a==='open-cost-flow-row'){event.stopImmediatePropagation();openCost(el.dataset.code,el.dataset.scope);return}if(a==='dashboard-filter'){window.dashboardFilter=el.dataset.filter;dashboardView()}else if(a==='cost-dashboard-kind'){window.costDashboardKind=el.dataset.kind;costDashboardView()}else if(a==='cost-dashboard-destination'){window.costDashboardDestination=el.value;costDashboardView()}else if(a==='cost-dashboard-group'){window.costDashboardGroup=el.value;costDashboardView()}else if(a==='cost-dashboard-below'){window.costDashboardBelow=el.checked;costDashboardView()}else if(a==='cost-dashboard-unpriced'){window.costDashboardUnpriced=el.checked;costDashboardView()}else if(a==='sort-cost-dashboard'){window.costDashboardSort=el.dataset.sort;window.costDashboardDirection=(window.costDashboardDirection||1)*-1;costDashboardView()}else if(a==='assembly-list-filter'){window.assemblyListFilter=el.dataset.filter;assemblyView()}else if(a==='order-filter'){window.orderFilter=el.dataset.filter;orderView()}else if(a==='part-search'){window.partSearch=el.value;partsView()}else if(a==='sort-parts'){window.partSort=el.dataset.sort;window.partSortDirection=(window.partSortDirection||1)*-1;partsView()}else if(a==='sort-assemblies'){window.assemblySort=el.dataset.sort;window.assemblySortDirection=(window.assemblySortDirection||1)*-1;assemblyView()}else if(a==='review-type'){window.checkType=window.checkType===el.dataset.type?'':el.dataset.type;window.reviewIndex=0;bomCheckView()}else if(a==='accept-review-group')acceptReviewGroup(el.dataset.type).catch(error);else if(a==='review-next'||a==='review-skip')reviewMove(1);else if(a==='review-prev')reviewMove(-1);else if(a==='review-set-revision')setBOMRevision(el.dataset.code,el.dataset.revision).catch(error);else if(a==='review-delete-empty')deleteLine(el.dataset.lineId).then(bomCheckView).catch(error);else if(a==='review-open-costing')openCost(el.dataset.code,'part');else if(a==='preview-master-upload')previewMasterUpload();else if(a==='commit-import')commitImportV4();else if(a==='folder-import')folderImportPreview(el);else if(a==='preview-images')previewImagesUpload();else if(a==='save-watched')saveWatchedFolders();else if(a==='refresh-watched')refreshWatchedFolders();else if(a==='save-data-dir')saveDataDirectory();else if(a==='show-all-raw')dataView(true);else if(a==='show-less-raw')dataView(false);else if(a==='flush-data')flushAll();else if(a==='save-order')saveOrder();else if(a==='load-order')loadOrder();else if(a==='export-order')downloadOrderExcel();else if(a==='download-pack')downloadPack();else if(a==='map-folder-file'){const select=document.querySelector(`[data-folder-path="${CSS.escape(el.dataset.path)}"]`),assembly=select?.value||el.dataset.suggested;if(!assembly)return alert('Choose an assembly');api('folder-map',json('POST',{path:el.dataset.path,assembly_code:assembly})).then(refreshWatchedFolders).catch(error)}});
 function start(){document.querySelector('main').style.margin='0 auto';const originalAssemblyDetail=assemblyDetail,originalPreview=previewDrawingUpdate,originalManual=manualDrawingSetup;assemblyDetail=async code=>{tab='ASSEMBLIES';nav();return originalAssemblyDetail(code)};previewDrawingUpdate=async args=>{tab='ASSEMBLIES';nav();args.approved_by=args.approved_by||localStorage.getItem('ab-approved-by')||'TG';localStorage.setItem('ab-approved-by',args.approved_by);window.dwgPreviewArgs=args;await originalPreview(args);const confirm=document.querySelector('[data-action="confirm-dwg"]');if(confirm){const form=document.createElement('section');form.className='card';form.innerHTML=`<label>Revision History summary<textarea id="dwg-summary">${esc(args.history_description||'')}</textarea></label><label>Approver initials <input id="dwg-approved" class="field" value="${esc(args.approved_by)}"></label><button data-action="refresh-dwg-preview">Update preview</button>`;confirm.parentElement.before(form)}};manualDrawingSetup=async args=>{tab='ASSEMBLIES';nav();return originalManual(args)};document.addEventListener('click',event=>{if(event.target.closest('[data-action="refresh-dwg-preview"]')){const args={...window.dwgPreviewArgs,history_description:$('#dwg-summary').value,approved_by:$('#dwg-approved').value||'TG'};localStorage.setItem('ab-approved-by',args.approved_by);previewDrawingUpdate(args).catch(error)}});render().catch(error)}start();
+const costOriginBase=costingView;
+costingView=async function(){await costOriginBase();const code=window.costCode||'',scope=window.costScope||'part',destination=document.querySelector('[data-action="cost-flow-destination"]')?.value||document.querySelector('#cost-destination')?.value||'AU';if(!code)return;const data=await api('cost-flow?'+new URLSearchParams({code,scope,destination})),result=data.result||{},product=result.product||{},host=document.querySelector('.cost-flow-layout');if(!host)return;document.querySelector('#cost-origin-card')?.remove();const fields=['paint_hours','paint_rate_cny','paint_material_cny','paint_tools_cny'],paint=scope==='assembly'||scope==='kit'?`<h4>Painting (CNY)</h4>${fields.map(field=>`<label class="toolbar">${field.replaceAll('_',' ')}<input class="field sm" type="number" step="0.01" data-action="origin-cost-input" data-field="${field}" value="${esc(product[field]??0)}"></label>`).join('')}`:'';host.insertAdjacentHTML('afterbegin',`<section class="card" id="cost-origin-card"><h3>Origin and destination duties</h3><label class="toolbar">Origin <input class="field sm" data-action="origin-cost-input" data-field="origin" value="${esc(product.origin||'CN')}"></label><label class="toolbar">Origin currency <input class="field sm" data-action="origin-cost-input" data-field="origin_currency" value="${esc(product.origin_currency||'')}"></label><label class="toolbar">Origin cost <input class="field sm" type="number" step="0.01" data-action="origin-cost-input" data-field="origin_cost" value="${esc(product.origin_cost??'')}"></label><p class="muted">Duty: ${fmt(result.duty_pct)}% · ${esc(result.duty_source||'default')}</p><h4>Product duty overrides</h4>${['AU','US','EU'].map(dest=>{const entry=(data.product_duties||[]).find(row=>row.destination===dest);return `<label class="toolbar">${dest}<input class="field sm" type="number" min="0" step="0.01" data-action="product-duty-input" data-destination="${dest}" value="${esc(entry?.duty_pct??'')}" placeholder="Inherited"></label>`}).join('')}${paint}</section>`)}
+document.addEventListener('change',event=>{const el=event.target;if(el.dataset.action==='origin-cost-input'){event.stopImmediatePropagation();const scope=window.costScope==='assembly_bom'?'assembly':window.costScope||'part';api('cost-input',json('POST',{scope,code:window.costCode,field:el.dataset.field,value:el.value})).then(costingView).catch(error)}else if(el.dataset.action==='product-duty-input'){event.stopImmediatePropagation();api('product-duty',json('POST',{product_code:window.costCode,destination:el.dataset.destination,duty_pct:el.value===''?null:el.value})).then(costingView).catch(error)}},true);
+const costOriginDashboardBase=costDashboardView;
+costDashboardView=async function(){await costOriginDashboardBase();const kind=window.costDashboardKind||'part',destination=window.costDashboardDestination||'AU',data=await api('cost-dashboard?'+new URLSearchParams({kind,destination}));if(data.europe_rates_unset){const heading=document.querySelector('#app h2');heading?.insertAdjacentHTML('afterend','<p class="status-pill status-amber">Europe rates not set</p>')}for(const row of data.rows||[]){const tr=[...document.querySelectorAll('.cost-dashboard-table tbody tr[data-code]')].find(item=>item.dataset.code===row.code);const cell=tr?.cells[2];if(!cell)continue;cell.insertAdjacentHTML('beforeend',`<br><small class="muted">Origin ${esc(row.origin||'CN')} · Duty ${fmt(row.duty_pct)}% (${esc(row.duty_source||'default')})</small>`)}};
 </script></body></html>"""
 
 
@@ -5236,6 +5410,12 @@ class Handler(BaseHTTPRequestHandler):
                                         "parts": dict_rows(con.execute("SELECT key,part_number,g_number,description,classification "
                                                                       "FROM parts ORDER BY key")),
                                         "settings": cost_settings(con),
+                                        "destination_overrides": dict_rows(con.execute(
+                                            "SELECT destination,key,value FROM destination_overrides "
+                                            "ORDER BY destination,key")),
+                                        "hs_duty": dict_rows(con.execute(
+                                            "SELECT destination,hs_code,duty_pct FROM hs_duty "
+                                            "ORDER BY destination,hs_code")),
                                         "fx_usd": dict_rows(con.execute("SELECT * FROM fx_usd ORDER BY currency"))})
             if path == "/api/cost-flow":
                 code = clean(qs.get("code"))
@@ -5265,7 +5445,10 @@ class Handler(BaseHTTPRequestHandler):
                 return _api_json(self, {"result": result,
                                         "flow": get_cost_flow(con, result.get("calculated_scope", result["scope"]),
                                                               destination),
-                                        "settings": cost_settings(con, destination),
+                                        "settings": cost_settings(con, destination, result.get("origin", "CN")),
+                                        "product_duties": dict_rows(con.execute(
+                                            "SELECT destination,duty_pct FROM product_dest_duty "
+                                            "WHERE product_code=? ORDER BY destination", (code,))),
                                         "fx": _cost_fx(con)})
             if path == "/api/cost-impact":
                 key = clean(qs.get("part"))
@@ -5281,6 +5464,9 @@ class Handler(BaseHTTPRequestHandler):
                 rows = cost_dashboard_rows(con, kind, destination, qs.get("below_target") == "1",
                                            qs.get("unpriced") == "1")
                 return _api_json(self, {"rows": rows, "kind": kind, "destination": destination,
+                                        "europe_rates_unset": destination == "EU" and not con.execute(
+                                            "SELECT 1 FROM destination_overrides WHERE destination='EU' LIMIT 1"
+                                        ).fetchone(),
                                         "groups": sorted({row.get(qs.get("group_by", "")) or "Unassigned"
                                                           for row in rows}) if qs.get("group_by") in
                                         ("classification", "supplier") else []})
@@ -5622,7 +5808,7 @@ class Handler(BaseHTTPRequestHandler):
                 scope = clean(body.get("scope")).lower()
                 destination = clean(body.get("destination")).upper()
                 blocks = body.get("blocks")
-                valid_types = {"exw", "markup", "fx", "labour", "packaging", "tooling", "freight_kg",
+                valid_types = {"exw", "paint", "markup", "fx", "labour", "packaging", "tooling", "freight_kg",
                                "pct_of", "checkpoint", "children", "kit_labour", "fixed", "multiply"}
                 if scope not in ("part", "kit", "assembly", "assembly_bom") or \
                         destination not in ("AU", "US", "EU") or \
@@ -5666,11 +5852,20 @@ class Handler(BaseHTTPRequestHandler):
                 if key not in COST_SETTINGS_DEFAULTS:
                     return _api_json(self, {"error": "setting is not editable"}, 400)
                 destination = clean(body.get("destination")).upper()
+                origin = clean(body.get("origin")).upper()
                 value = clean(body.get("value"))
                 if key != "approver_initials" and number(value) is None:
                     return _api_json(self, {"error": "setting value must be numeric"}, 400)
                 if destination:
-                    if destination not in ("AU", "US", "EU"):
+                    if origin:
+                        if destination not in ("AU", "US", "EU"):
+                            return _api_json(self, {"error": "unknown destination"}, 400)
+                        destination = f"{origin}>{destination}"
+                    elif ">" in destination:
+                        route_origin, route_destination = destination.rsplit(">", 1)
+                        if not route_origin or route_destination not in ("AU", "US", "EU"):
+                            return _api_json(self, {"error": "unknown destination route"}, 400)
+                    elif destination not in ("AU", "US", "EU"):
                         return _api_json(self, {"error": "unknown destination"}, 400)
                     con.execute("INSERT INTO destination_overrides(destination,key,value) VALUES(?,?,?) "
                                 "ON CONFLICT(destination,key) DO UPDATE SET value=excluded.value",
@@ -5680,10 +5875,40 @@ class Handler(BaseHTTPRequestHandler):
                                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
                 con.commit()
                 return _api_json(self, {"ok": True})
+            if path == "/api/hs-duty":
+                destination = clean(body.get("destination")).upper()
+                hs_code = clean(body.get("hs_code"))
+                duty_pct = number(body.get("duty_pct"))
+                if destination not in ("AU", "US", "EU") or not hs_code or duty_pct is None or duty_pct < 0:
+                    return _api_json(self, {"error": "destination, HS code, and non-negative duty are required"}, 400)
+                con.execute("""INSERT INTO hs_duty(destination,hs_code,duty_pct) VALUES(?,?,?)
+                    ON CONFLICT(destination,hs_code) DO UPDATE SET duty_pct=excluded.duty_pct""",
+                    (destination, hs_code, duty_pct))
+                con.commit()
+                return _api_json(self, {"ok": True})
+            if path == "/api/product-duty":
+                product_code = clean(body.get("product_code"))
+                destination = clean(body.get("destination")).upper()
+                duty_pct = number(body.get("duty_pct"))
+                exists = con.execute("SELECT 1 FROM parts WHERE key=?", (product_code,)).fetchone() or \
+                    con.execute("SELECT 1 FROM assemblies WHERE code=?", (product_code,)).fetchone()
+                if not exists or destination not in ("AU", "US", "EU"):
+                    return _api_json(self, {"error": "product or destination not found"}, 404)
+                if duty_pct is None:
+                    con.execute("DELETE FROM product_dest_duty WHERE product_code=? AND destination=?",
+                                (product_code, destination))
+                elif duty_pct < 0:
+                    return _api_json(self, {"error": "duty must be non-negative"}, 400)
+                else:
+                    con.execute("""INSERT INTO product_dest_duty(product_code,destination,duty_pct) VALUES(?,?,?)
+                        ON CONFLICT(product_code,destination) DO UPDATE SET duty_pct=excluded.duty_pct""",
+                        (product_code, destination, duty_pct))
+                con.commit()
+                return _api_json(self, {"ok": True})
             if path == "/api/fx-usd":
                 currency = clean(body.get("currency")).upper()
                 rate = number(body.get("usd_per_unit"))
-                if currency not in COST_FX_DEFAULTS or rate is None or rate < 0:
+                if not re.fullmatch(r"[A-Z]{3}", currency) or rate is None or rate < 0:
                     return _api_json(self, {"error": "invalid USD FX rate"}, 400)
                 con.execute("""INSERT INTO fx_usd(currency,usd_per_unit,updated) VALUES(?,?,?)
                     ON CONFLICT(currency) DO UPDATE SET usd_per_unit=excluded.usd_per_unit,
@@ -5699,11 +5924,14 @@ class Handler(BaseHTTPRequestHandler):
                                "hs_code", "duty_exempt", "web_rrp_aud", "po_value_usd_override",
                                "landed_usd_override", "landed_checkpoint_usd_override", "cost_notes",
                                "tool_usd_override", "tool_unit_usd_override", "markup_cny_override",
-                               "exw_usd_override", "freight_usd_override"}
+                               "exw_usd_override", "freight_usd_override", "origin", "origin_currency",
+                               "origin_cost"}
                 elif scope in ("kit", "assembly"):
                     table, key_column = "assemblies", "code"
                     allowed = {"labour_cny", "packaging_usd", "weight_kg", "hs_code", "web_rrp_aud",
-                               "reference_landed_usd", "labour_hours"}
+                               "reference_landed_usd", "labour_hours", "origin", "origin_currency",
+                               "origin_cost", "paint_hours", "paint_rate_cny", "paint_material_cny",
+                               "paint_tools_cny"}
                 else:
                     return _api_json(self, {"error": "invalid costing scope"}, 400)
                 if field not in allowed:
@@ -5713,9 +5941,12 @@ class Handler(BaseHTTPRequestHandler):
                            "duty_exempt", "web_rrp_aud", "po_value_usd_override", "landed_usd_override",
                            "landed_checkpoint_usd_override", "labour_cny", "reference_landed_usd",
                            "tool_usd_override", "tool_unit_usd_override", "markup_cny_override",
-                           "exw_usd_override", "freight_usd_override"}
+                           "exw_usd_override", "freight_usd_override", "origin_cost", "paint_hours",
+                           "paint_rate_cny", "paint_material_cny", "paint_tools_cny"}
                 if field in numeric:
                     value = number(value) if clean(value) else None
+                elif field in ("origin", "origin_currency"):
+                    value = clean(value).upper()
                 if not con.execute(f"SELECT 1 FROM {table} WHERE {key_column}=?", (code,)).fetchone():
                     return _api_json(self, {"error": "product not found"}, 404)
                 before = {}
