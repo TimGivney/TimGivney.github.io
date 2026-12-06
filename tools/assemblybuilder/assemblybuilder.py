@@ -2717,6 +2717,16 @@ def parse_master_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
                 "_provided_fields": assembly_fields_present,
             })
 
+        imported_part_aliases = defaultdict(set)
+        for part in parsed["parts"]:
+            for alias in (part.get("key"), part.get("part_number"), part.get("g_number")):
+                if clean(alias):
+                    imported_part_aliases[clean(alias).upper()].add(part["key"])
+
+        def imported_part_key(alias):
+            matches = imported_part_aliases.get(clean(alias).upper(), set())
+            return next(iter(matches)) if len(matches) == 1 else None
+
         headers, rows = table("BOM")
         default_sort = defaultdict(int)
         for row in rows:
@@ -2728,14 +2738,19 @@ def parse_master_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
             raw_part_number = clean(value(row, headers, "part number raw")) \
                 if "part number raw" in headers else part_number
             description = clean(value(row, headers, "description")).upper()
+            part = None
+            key = ""
             if bom_part_key:
                 part = con.execute("SELECT key FROM parts WHERE upper(key)=?", (bom_part_key,)).fetchone()
-            else:
+                key = part["key"] if part else imported_part_key(bom_part_key) or ""
+            if not key and part_number:
                 part = con.execute("""SELECT key FROM parts WHERE upper(key)=? OR upper(g_number)=?
                                       OR upper(part_number)=? ORDER BY CASE WHEN upper(description)=? THEN 0
                                       WHEN upper(g_number)=? THEN 1 WHEN upper(key)=? THEN 2 ELSE 3 END LIMIT 1""",
                                    (part_number, part_number, part_number, description, part_number, part_number)).fetchone()
-            key = part["key"] if part else (bom_part_key or part_number or "")
+                key = part["key"] if part else imported_part_key(part_number) or ""
+            if not key:
+                key = bom_part_key or part_number or ""
             sort_value = number(value(row, headers, "sort"))
             if sort_value is None:
                 sort_value = default_sort[code]

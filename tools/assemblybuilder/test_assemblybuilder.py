@@ -2062,6 +2062,43 @@ class AssemblyBuilderTests(unittest.TestCase):
         unchanged = ab.preview_master_workbook(path, self.con)
         self.assertEqual(unchanged["changes"], [])
 
+    def test_master_bom_resolves_new_part_number_alias_to_imported_key(self):
+        path = Path(self.temp.name) / "new-master-bom-alias.xlsx"
+        path.write_bytes(ab.master_workbook_export(self.con))
+        workbook = openpyxl.load_workbook(path)
+
+        parts = workbook["Parts"]
+        part_headers = {ab.clean(cell.value): cell.column for cell in parts[1]}
+        part_row = [None] * len(part_headers)
+        for field, value in {"Part Key": "G-NEW", "Part Number": "PBNEW", "G-Number": "G-NEW",
+                             "Description": "Incoming alias part", "EXW CNY": 10}.items():
+            part_row[part_headers[field] - 1] = value
+        parts.append(part_row)
+
+        assemblies = workbook["Assemblies"]
+        assembly_headers = {ab.clean(cell.value): cell.column for cell in assemblies[1]}
+        assembly_row = [None] * len(assembly_headers)
+        for field, value in {"Code": "ASM-NEW", "Name": "New assembly", "Type": "ASSEMBLY"}.items():
+            assembly_row[assembly_headers[field] - 1] = value
+        assemblies.append(assembly_row)
+
+        bom = workbook["BOM"]
+        bom_headers = {ab.clean(cell.value): cell.column for cell in bom[1]}
+        bom_row = [None] * len(bom_headers)
+        for field, value in {"Assembly Code": "ASM-NEW", "Item": "1", "Qty": 1, "Part Key": "PBNEW",
+                             "Part Number": "PBNEW", "Part Number Raw": "PBNEW",
+                             "Description": "Incoming alias part"}.items():
+            bom_row[bom_headers[field] - 1] = value
+        bom.append(bom_row)
+        workbook.save(path)
+
+        preview = ab.preview_master_workbook(path, self.con)
+        parsed_bom = ab.PREVIEWS[preview["preview_id"]]["parsed"]["bom"]
+        self.assertEqual(parsed_bom[0]["part_key"], "G-NEW")
+        ab.commit_master_workbook(preview["preview_id"], self.con)
+        self.assertEqual(self.con.execute(
+            "SELECT part_key FROM bom_lines WHERE assembly_code='ASM-NEW'").fetchone()[0], "G-NEW")
+
     def test_master_workbook_settings_export_uses_global_values(self):
         self.con.execute("INSERT OR REPLACE INTO cost_settings(key,value) VALUES('duty_pct','7')")
         self.con.execute("""INSERT INTO destination_overrides(destination,key,value) VALUES('AU','duty_pct','1')
