@@ -1203,6 +1203,52 @@ class AssemblyBuilderTests(unittest.TestCase):
             "SELECT COUNT(*) FROM assemblies WHERE code='KIT-EXISTING-PART'").fetchone()[0], 0)
         self.assertEqual(ab.preview_register_workbook(path, self.con)["counts"]["flags"], 0)
 
+    def test_bom_and_cad_import_link_unique_register_pb_without_merging_ambiguous_matches(self):
+        self.con.executemany("""INSERT INTO parts(key,part_number,g_number)
+            VALUES(?,?,?)""", [
+            ("G-REGISTERED", "PB-REGISTERED", "G-REGISTERED"),
+            ("G-DUP-1", "PB-DUP", "G-DUP-1"),
+            ("G-DUP-2", "PB-DUP", "G-DUP-2"),
+        ])
+        self.con.commit()
+        workbook = openpyxl.Workbook()
+        assemblies = workbook.active
+        assemblies.title = "Assemblies"
+        assemblies.append(["Code", "Name", "Type", "Revision", "Drawing Ref", "Notes"])
+        assemblies.append(["ASM-REGISTER-IMPORT", "Register import", "ASSEMBLY", "A", "", ""])
+        bom = workbook.create_sheet("BOM")
+        bom.append(["Assembly Code", "Item", "Qty", "Part Number", "Description"])
+        bom.append(["ASM-REGISTER-IMPORT", "1", 1, "PB-REGISTERED", "Registered part"])
+        bom.append(["ASM-REGISTER-IMPORT", "2", 1, "PB-DUP", "Ambiguous PB"])
+        path = Path(self.temp.name) / "starter-after-register.xlsx"
+        workbook.save(path)
+
+        preview = ab.preview_import(path, self.con)
+        preview_parts = {row["key"] for row in preview["parts"]}
+        self.assertNotIn("PB-REGISTERED", preview_parts)
+        self.assertIn("PB-DUP", preview_parts)
+        ab.commit_import(preview["preview_id"], None, self.con)
+        starter_keys = dict(self.con.execute(
+            "SELECT item,part_key FROM bom_lines WHERE assembly_code='ASM-REGISTER-IMPORT'"))
+        self.assertEqual(starter_keys["1"], "G-REGISTERED")
+        self.assertEqual(starter_keys["2"], "PB-DUP")
+        self.assertEqual(self.con.execute(
+            "SELECT COUNT(*) FROM parts WHERE key='PB-REGISTERED'").fetchone()[0], 0)
+        self.assertEqual(self.con.execute(
+            "SELECT COUNT(*) FROM parts WHERE upper(part_number)='PB-DUP'").fetchone()[0], 3)
+
+        cad = openpyxl.Workbook()
+        sheet = cad.active
+        sheet.append(["Item", "Qty", "Part Number", "Description"])
+        sheet.append(["1", 1, "PB-REGISTERED", "Registered part"])
+        cad_path = Path(self.temp.name) / "cad-after-register.xlsx"
+        cad.save(cad_path)
+        cad_preview = ab.preview_import(cad_path, self.con, mode="cad", assembly_code="ASM-CAD-REGISTER")
+        ab.commit_import(cad_preview["preview_id"], None, self.con)
+        self.assertEqual(self.con.execute(
+            "SELECT part_key FROM bom_lines WHERE assembly_code='ASM-CAD-REGISTER'").fetchone()[0],
+            "G-REGISTERED")
+
     def test_cost_duplicate_keeps_real_drawing_number_from_nonwinning_row(self):
         self.con.execute("""INSERT INTO parts(key,part_number,g_number)
                             VALUES('PB303','HW-LE-M10-ZP','HW-LE-M10-ZP')""")

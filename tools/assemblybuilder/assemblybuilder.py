@@ -1994,6 +1994,9 @@ def _line_match(line: dict) -> str:
 def preview_import(path: str | Path, con: sqlite3.Connection, mode: str = "workbook",
                    assembly_code: str = "") -> dict:
     parsed = parse_import(path, mode, assembly_code)
+    for lines in parsed["bom"].values():
+        for line in lines:
+            line["part_key"] = _resolve_import_part_key(con, line, line["part_key"])
     parsed["prices"] = [price for price in parsed["prices"] if not price_exists(con, price)]
     parsed["flags"] = [flag for flag in parsed["flags"] if not con.execute(
         "SELECT 1 FROM flags WHERE assembly_code=? AND item=? AND issue=?",
@@ -2090,16 +2093,37 @@ def upsert_part(con: sqlite3.Connection, part: dict) -> None:
                                             "weight_kg", "suggested_code", "notes")) + (now(),))
 
 
-def upsert_bom_part(con: sqlite3.Connection, assembly_code: str, line: dict, key: str) -> None:
-    if not key or con.execute("SELECT 1 FROM assemblies WHERE code=?", (key,)).fetchone():
-        return
-    existing = con.execute("SELECT description FROM parts WHERE key=?", (key,)).fetchone()
+def _resolve_import_part_key(con: sqlite3.Connection, line: dict, key: str) -> str:
+    key = clean(key)
+    if not key or con.execute("SELECT 1 FROM assemblies WHERE upper(trim(code))=?",
+                              (key.upper(),)).fetchone():
+        return key
+    existing = con.execute("SELECT key FROM parts WHERE upper(trim(key))=?",
+                           (key.upper(),)).fetchone()
     if existing:
-        return
+        return existing["key"]
+    raw_pb = clean(line.get("part_number_raw"))
+    if raw_pb:
+        matches = con.execute("SELECT key FROM parts WHERE upper(trim(part_number))=? ORDER BY key",
+                              (raw_pb.upper(),)).fetchall()
+        if len(matches) == 1:
+            return matches[0]["key"]
+    return key
+
+
+def upsert_bom_part(con: sqlite3.Connection, assembly_code: str, line: dict, key: str) -> str:
+    key = _resolve_import_part_key(con, line, key)
+    if not key or con.execute("SELECT 1 FROM assemblies WHERE upper(trim(code))=?",
+                              (key.upper(),)).fetchone():
+        return key
+    existing = con.execute("SELECT 1 FROM parts WHERE upper(trim(key))=?", (key.upper(),)).fetchone()
+    if existing:
+        return key
     upsert_part(con, {"key": key, "part_number": line.get("part_number_raw"), "g_number": "",
                       "description": clean(line.get("description")), "material": line.get("material"), "classification": "",
                       "supplier": "", "supplier_type": "", "hs_code": "", "weight_kg": None,
                       "suggested_code": "", "notes": ""})
+    return key
 
 
 def commit_import(preview_id: str, selected: list[str] | None, con: sqlite3.Connection) -> dict:
@@ -2141,7 +2165,7 @@ def commit_import(preview_id: str, selected: list[str] | None, con: sqlite3.Conn
                 if key in (set(parsed["assemblies"]) | set(parsed["bom"])) or \
                         con.execute("SELECT 1 FROM assemblies WHERE code=?", (key,)).fetchone():
                     continue
-                upsert_bom_part(con, code, line, key)
+                line["part_key"] = upsert_bom_part(con, code, line, key)
             con.execute("DELETE FROM bom_lines WHERE assembly_code=?", (code,))
             for i, line in enumerate(parsed["bom"][code]):
                 con.execute("""INSERT INTO bom_lines(assembly_code,item,qty,part_key,part_number_raw,description,
