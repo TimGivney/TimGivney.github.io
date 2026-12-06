@@ -1278,6 +1278,33 @@ class AssemblyBuilderTests(unittest.TestCase):
         self.assertEqual(ab._register_real_pb("PB-123", "G-1"), "PB-123")
         self.assertEqual(ab._cost_real_pb("PB-123", "G-1"), "PB-123")
 
+    def test_cost_reimport_preserves_existing_pb_when_incoming_drawing_is_blank_or_rejected(self):
+        self.con.executemany("""INSERT INTO parts(key,part_number,g_number)
+            VALUES(?,?,?)""", [
+            ("G-REJECT", "PB-KEEP-REJECT", "G-REJECT"),
+            ("G-BLANK", "PB-KEEP-BLANK", "G-BLANK"),
+            ("G20C26-0001-SS1", "B-720-8MGT-15-G", "G20C26-0001-SS1"),
+        ])
+        self.con.commit()
+        workbook = openpyxl.Workbook()
+        sheet = workbook.active
+        sheet.title = "Master"
+        sheet.append(["Part Number", "Drawing Number", "Description", "EXW CNY"])
+        sheet.append(["G-REJECT", "----", "Rejected drawing", 10])
+        sheet.append(["G-BLANK", "", "Blank drawing", 11])
+        sheet.append(["G20C26-0001-SS1", "B-720-8MGT-15-G", "Hose clamp", 12])
+        path = Path(self.temp.name) / "cost-preserve-drawing.xlsx"
+        workbook.save(path)
+
+        preview = ab.preview_cost_workbook(path, self.con)
+        ab.commit_cost_workbook(preview["preview_id"], self.con)
+        self.assertEqual(self.con.execute(
+            "SELECT part_number FROM parts WHERE key='G-REJECT'").fetchone()[0], "PB-KEEP-REJECT")
+        self.assertEqual(self.con.execute(
+            "SELECT part_number FROM parts WHERE key='G-BLANK'").fetchone()[0], "PB-KEEP-BLANK")
+        self.assertEqual(self.con.execute(
+            "SELECT part_number FROM parts WHERE key='G20C26-0001-SS1'").fetchone()[0], "")
+
     def test_register_upload_preview_and_commit_use_auto_detected_flow(self):
         workbook = openpyxl.Workbook()
         sheet = workbook.active

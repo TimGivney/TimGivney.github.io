@@ -1852,10 +1852,10 @@ def commit_cost_workbook(preview_id: str, con: sqlite3.Connection) -> dict:
             provided_fields = part.get("_provided_fields", set(part_fields))
             identity_updates = {
                 "part_number": """part_number=CASE
-                    WHEN upper(excluded.g_number)='G20C26-0001-SS1' THEN ''
-                    WHEN upper(parts.part_number)=upper(excluded.g_number)
-                    THEN COALESCE(NULLIF(excluded.part_number,''),'')
-                    ELSE COALESCE(NULLIF(excluded.part_number,''),parts.part_number) END""",
+                    WHEN NULLIF(trim(excluded.part_number),'') IS NOT NULL THEN excluded.part_number
+                    WHEN upper(excluded.g_number)='G20C26-0001-SS1'
+                        AND upper(trim(parts.part_number))='B-720-8MGT-15-G' THEN ''
+                    ELSE parts.part_number END""",
                 "g_number": "g_number=COALESCE(NULLIF(excluded.g_number,''),parts.g_number)",
                 "description": "description=COALESCE(NULLIF(excluded.description,''),parts.description)",
                 "classification": "classification=COALESCE(NULLIF(excluded.classification,''),parts.classification)",
