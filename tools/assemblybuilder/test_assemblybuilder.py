@@ -1178,6 +1178,31 @@ class AssemblyBuilderTests(unittest.TestCase):
             "drawing_refs_filled": 0, "flags": 0,
         })
 
+    def test_register_kit_code_already_stored_as_part_is_flagged_not_assembled(self):
+        self.con.execute("""INSERT INTO parts(key,part_number,g_number,description)
+                            VALUES('KIT-EXISTING-PART','PB-KIT-EXISTING','KIT-EXISTING-PART','Existing kit part')""")
+        self.con.commit()
+        workbook = openpyxl.Workbook()
+        sheet = workbook.active
+        sheet.title = "Master"
+        sheet.append(["PartsBender\nPart Number", "PartsBender 3D\nDrawing #/ Ref",
+                      "PartsBender Description", "Classification"])
+        sheet.append(["KIT-EXISTING-PART", "PB-KIT-EXISTING", "Existing kit part", ""])
+        path = Path(self.temp.name) / "register-existing-kit-part.xlsx"
+        workbook.save(path)
+
+        preview = ab.preview_register_workbook(path, self.con)
+        self.assertEqual(preview["counts"], {
+            "new_parts": 0, "new_kits_assemblies": 0, "g_filled": 0, "pb_filled": 0,
+            "drawing_refs_filled": 0, "flags": 1,
+        })
+        self.assertEqual(preview["flags"][0]["issue"], "register kit exists as part")
+        result = ab.commit_register_workbook(preview["preview_id"], self.con)
+        self.assertEqual(result["counts"], preview["counts"])
+        self.assertEqual(self.con.execute(
+            "SELECT COUNT(*) FROM assemblies WHERE code='KIT-EXISTING-PART'").fetchone()[0], 0)
+        self.assertEqual(ab.preview_register_workbook(path, self.con)["counts"]["flags"], 0)
+
     def test_cost_duplicate_keeps_real_drawing_number_from_nonwinning_row(self):
         self.con.execute("""INSERT INTO parts(key,part_number,g_number)
                             VALUES('PB303','HW-LE-M10-ZP','HW-LE-M10-ZP')""")

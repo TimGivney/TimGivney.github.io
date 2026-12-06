@@ -1170,6 +1170,8 @@ def _register_plan(con: sqlite3.Connection, parsed: dict) -> dict:
             g_number.startswith("ASM-") and not existing_assembly and not existing
         if drawing_assembly_missing:
             add_flag(g_number, "Drawing register assembly not in app", part["source_rows"], g_number)
+        if existing and not existing_assembly and g_number.startswith(("KIT-", "ASM-")):
+            add_flag(existing["key"], "register kit exists as part", part["source_rows"], g_number)
         if existing_assembly:
             target_key = existing_assembly["code"]
             app_drawing_ref = clean(existing_assembly["drawing_ref"])
