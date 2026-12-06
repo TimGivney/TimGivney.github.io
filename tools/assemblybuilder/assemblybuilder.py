@@ -2877,7 +2877,7 @@ def commit_master_workbook(preview_id: str, con: sqlite3.Connection) -> dict:
                 if line["part_key"] and not line.get("part_key_explicit") \
                         and not con.execute("SELECT 1 FROM parts WHERE key=?", (line["part_key"],)).fetchone() \
                         and not con.execute("SELECT 1 FROM assemblies WHERE code=?", (line["part_key"],)).fetchone():
-                    upsert_bom_part(con, line["assembly_code"], line, line["part_key"])
+                    line["part_key"] = upsert_bom_part(con, line["assembly_code"], line, line["part_key"])
                 con.execute("""INSERT INTO bom_lines(assembly_code,item,qty,part_key,part_number_raw,description,
                     material,section,notes,sort) VALUES(?,?,?,?,?,?,?,?,?,?)""",
                     (line["assembly_code"], line["item"], line["qty"], line["part_key"], line["part_number_raw"],
@@ -5873,12 +5873,12 @@ class Handler(BaseHTTPRequestHandler):
                     pn = value if field == "part_number_raw" else row["part_number_raw"]
                     desc = value if field == "description" else row["description"]
                     new_key = part_key(pn, desc)
-                    value_for_key = new_key
                     if field == "part_number_raw":
+                        resolved_key = upsert_bom_part(con, row["assembly_code"],
+                                                       {**dict(row), "part_number_raw": pn, "description": desc},
+                                                       new_key)
                         con.execute("UPDATE bom_lines SET part_number_raw=?,part_key=? WHERE id=?",
-                                    (value, value_for_key, rowid))
-                        upsert_bom_part(con, row["assembly_code"],
-                                        {**dict(row), "part_number_raw": pn, "description": desc}, new_key)
+                                    (value, resolved_key, rowid))
                         after = con.execute("SELECT * FROM bom_lines WHERE id=?", (rowid,)).fetchone()
                         record_snapshot_edit(con, table, rowid, field, old, after)
                         con.commit()
@@ -5888,9 +5888,9 @@ class Handler(BaseHTTPRequestHandler):
                 con.execute(f"UPDATE {table} SET {field}=? WHERE {col}=?", (value, rowid))
                 if table == "bom_lines" and field == "description":
                     new_key = part_key(row["part_number_raw"], value)
-                    con.execute("UPDATE bom_lines SET part_key=? WHERE id=?", (new_key, rowid))
-                    upsert_bom_part(con, row["assembly_code"],
-                                    {**dict(row), "description": value}, new_key)
+                    resolved_key = upsert_bom_part(con, row["assembly_code"],
+                                                   {**dict(row), "description": value}, new_key)
+                    con.execute("UPDATE bom_lines SET part_key=? WHERE id=?", (resolved_key, rowid))
                 if table in ("bom_lines", "part_costs", "assembly_other_costs"):
                     after = con.execute(f"SELECT * FROM {table} WHERE {col}=?", (rowid,)).fetchone()
                     record_snapshot_edit(con, table, rowid, field, old, after)

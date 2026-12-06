@@ -134,6 +134,43 @@ class AssemblyBuilderTests(unittest.TestCase):
         self.assertEqual(self.con.execute("SELECT description FROM parts WHERE key=?", (key,)).fetchone()[0],
                          'M8 bolt “30 mm”')
 
+    def test_bom_editor_and_master_import_store_unique_pb_resolved_key(self):
+        self.con.execute("""INSERT INTO parts(key,part_number,g_number,description)
+                            VALUES('REGISTERED-PBX','PBX','G-REGISTERED-PBX','Registered PBX')""")
+        self.con.commit()
+        self.add_assembly("ASM-EDITOR", [{"key": "OLD-PART", "part": "OLD-PART", "item": "1", "qty": 1}])
+        line_id = self.con.execute("SELECT id FROM bom_lines WHERE assembly_code='ASM-EDITOR'").fetchone()[0]
+        headers = {"Content-Type": "application/json", "X-PB-App": "1"}
+        with self.http_server() as base:
+            status, response = self.request(base, "POST", "/api/field",
+                {"table": "bom_lines", "id": line_id, "field": "part_number_raw", "value": "PBX"}, headers)
+        self.assertEqual(status, 200, response)
+        self.assertEqual(self.con.execute(
+            "SELECT part_key FROM bom_lines WHERE id=?", (line_id,)).fetchone()[0], "REGISTERED-PBX")
+
+        workbook = openpyxl.Workbook()
+        parts = workbook.active
+        parts.title = "Parts"
+        parts.append(["Part Key", "Part Number", "G-Number", "Description"])
+        parts.append(["MASTER-PBX", "PBX", "G-MASTER-PBX", "Master PBX"])
+        assemblies = workbook.create_sheet("Assemblies")
+        assemblies.append(["Code", "Name", "Type", "Revision", "Drawing Ref", "Notes"])
+        assemblies.append(["ASM-MASTER", "Master import", "ASSEMBLY", "A", "", ""])
+        bom = workbook.create_sheet("BOM")
+        bom.append(["Assembly Code", "Item", "Qty", "Part Number", "Description"])
+        bom.append(["ASM-MASTER", "1", 1, "PBX", "Master PBX"])
+        path = Path(self.temp.name) / "master-import-alias.xlsx"
+        workbook.save(path)
+
+        fresh = ab.db(Path(self.temp.name) / "master-import-db" / "assemblies.db")
+        try:
+            preview = ab.preview_master_workbook(path, fresh)
+            ab.commit_master_workbook(preview["preview_id"], fresh)
+            self.assertEqual(fresh.execute(
+                "SELECT part_key FROM bom_lines WHERE assembly_code='ASM-MASTER'").fetchone()[0], "MASTER-PBX")
+        finally:
+            fresh.close()
+
     def test_starter_shaped_import_keeps_line_descriptions_and_reimports_identically(self):
         wb = openpyxl.Workbook()
         ws = wb.active
