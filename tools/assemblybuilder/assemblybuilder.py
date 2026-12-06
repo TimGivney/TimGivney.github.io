@@ -1194,7 +1194,13 @@ def _register_plan(con: sqlite3.Connection, parsed: dict) -> dict:
         elif existing:
             target_key = existing["key"]
             app_pb = clean(existing["part_number"])
-            own_g = clean(existing["g_number"]) or g_number
+            own_g = clean(existing["g_number"])
+            if not own_g:
+                changes["g_number"] = g_number
+                plan["g_filled"].append({"g_number": g_number, "part_key": target_key,
+                                         "old": "", "new": g_number,
+                                         "source_rows": part["source_rows"]})
+                own_g = g_number
             if pb_number:
                 if not app_pb or app_pb.upper() == own_g.upper():
                     if app_pb.upper() != pb_number.upper():

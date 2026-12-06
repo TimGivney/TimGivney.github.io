@@ -1203,6 +1203,27 @@ class AssemblyBuilderTests(unittest.TestCase):
             "SELECT COUNT(*) FROM assemblies WHERE code='KIT-EXISTING-PART'").fetchone()[0], 0)
         self.assertEqual(ab.preview_register_workbook(path, self.con)["counts"]["flags"], 0)
 
+    def test_register_fills_g_when_existing_part_key_is_the_g_number(self):
+        self.con.execute("""INSERT INTO parts(key,part_number,g_number,description)
+                            VALUES('G-KEY-FILL','PB-KEY-FILL','','Keyed by G')""")
+        self.con.commit()
+        workbook = openpyxl.Workbook()
+        sheet = workbook.active
+        sheet.title = "Master"
+        sheet.append(["PartsBender\nPart Number", "PartsBender 3D\nDrawing #/ Ref",
+                      "PartsBender Description", "Classification"])
+        sheet.append(["G-KEY-FILL", "PB-KEY-FILL", "Keyed by G", ""])
+        path = Path(self.temp.name) / "register-keyed-by-g.xlsx"
+        workbook.save(path)
+
+        preview = ab.preview_register_workbook(path, self.con)
+        self.assertEqual(preview["counts"]["g_filled"], 1)
+        self.assertEqual(preview["counts"]["new_parts"], 0)
+        ab.commit_register_workbook(preview["preview_id"], self.con)
+        self.assertEqual(self.con.execute(
+            "SELECT g_number FROM parts WHERE key='G-KEY-FILL'").fetchone()[0], "G-KEY-FILL")
+        self.assertEqual(ab.preview_register_workbook(path, self.con)["counts"]["g_filled"], 0)
+
     def test_bom_and_cad_import_link_unique_register_pb_without_merging_ambiguous_matches(self):
         self.con.executemany("""INSERT INTO parts(key,part_number,g_number)
             VALUES(?,?,?)""", [
