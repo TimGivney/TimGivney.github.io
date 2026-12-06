@@ -1045,13 +1045,18 @@ def _register_header_indices(row) -> dict[str, int] | None:
     g_number = headers.get("partsbender part number")
     pb_number = next((index for name, index in headers.items()
                       if name.startswith("partsbender 3d drawing")), None)
-    if g_number is None or pb_number is None:
-        return None
-    description = next((index for name, index in headers.items()
-                        if name.startswith("partsbender description")), None)
-    classification = headers.get("classification")
-    return {"g_number": g_number, "part_number": pb_number,
-            "description": description, "classification": classification}
+    if g_number is not None and pb_number is not None:
+        description = next((index for name, index in headers.items()
+                            if name.startswith("partsbender description")), None)
+        return {"g_number": g_number, "part_number": pb_number,
+                "description": description, "classification": headers.get("classification"),
+                "format": "part_register"}
+    if all(name in headers for name in ("part number", "drawing number", "2d drawing revision")):
+        return {"g_number": headers["part number"], "part_number": headers["drawing number"],
+                "description": headers.get("description"), "classification": headers.get("classification"),
+                "format": "drawing_register"}
+    return None
+
 
 
 REGISTER_NON_PB_VALUES = {"HARDWARE", "PB TBA", "TBA", "TBC", "N/A", "-"}
@@ -1112,7 +1117,8 @@ def parse_register_workbook(path: str | Path) -> dict:
                 "source_rows": [row["source_row"] for row in rows],
                 "real_pbs": real_pbs,
             })
-        return {"parts": parts, "pb_to_g": {pb: sorted(g_numbers) for pb, g_numbers in pb_to_g.items()}}
+        return {"parts": parts, "pb_to_g": {pb: sorted(g_numbers) for pb, g_numbers in pb_to_g.items()},
+                "format": indices["format"]}
     finally:
         workbook.close()
 
@@ -1121,6 +1127,11 @@ def _register_part_by_g(con: sqlite3.Connection, g_number: str):
     return con.execute("""SELECT * FROM parts WHERE upper(g_number)=? OR upper(key)=?
         ORDER BY CASE WHEN upper(key)=? THEN 0 WHEN upper(g_number)=? THEN 1 ELSE 2 END,key LIMIT 1""",
                        (g_number, g_number, g_number, g_number)).fetchone()
+
+
+def _register_assembly_by_g(con: sqlite3.Connection, g_number: str):
+    return con.execute("SELECT * FROM assemblies WHERE upper(trim(code))=? ORDER BY code LIMIT 1",
+                       (clean(g_number).upper(),)).fetchone()
 
 
 def _register_part_by_pb(con: sqlite3.Connection, pb_number: str):
@@ -1132,7 +1143,8 @@ def _register_part_by_pb(con: sqlite3.Connection, pb_number: str):
 
 def _register_plan(con: sqlite3.Connection, parsed: dict) -> dict:
     plan = {"new_parts": [], "new_assemblies": [], "updates": [], "g_filled": [],
-            "pb_filled": [], "flags": [], "rows": []}
+            "pb_filled": [], "drawing_refs_filled": [], "assembly_updates": [],
+            "flags": [], "rows": []}
     flag_keys = set()
 
     def add_flag(part_key_value: str, issue: str, source_rows: list[int], g_number: str):
@@ -1152,8 +1164,27 @@ def _register_plan(con: sqlite3.Connection, parsed: dict) -> dict:
         target_key = g_number
         action = "unchanged"
         changes = {}
+        existing_assembly = _register_assembly_by_g(con, g_number)
         existing = _register_part_by_g(con, g_number)
-        if existing:
+        drawing_assembly_missing = parsed.get("format") == "drawing_register" and \
+            g_number.startswith("ASM-") and not existing_assembly and not existing
+        if drawing_assembly_missing:
+            add_flag(g_number, "Drawing register assembly not in app", part["source_rows"], g_number)
+        if existing_assembly:
+            target_key = existing_assembly["code"]
+            app_drawing_ref = clean(existing_assembly["drawing_ref"])
+            if pb_number and not app_drawing_ref:
+                changes["drawing_ref"] = pb_number
+                plan["assembly_updates"].append({"code": target_key, "drawing_ref": pb_number})
+                plan["drawing_refs_filled"].append({"g_number": g_number, "assembly_code": target_key,
+                                                    "old": app_drawing_ref, "new": pb_number,
+                                                    "source_rows": part["source_rows"]})
+                action = "drawing_ref_filled"
+            elif pb_number and app_drawing_ref.upper() != pb_number.upper():
+                add_flag(target_key, f"Register drawing ref {pb_number} differs from app drawing ref {app_drawing_ref}",
+                         part["source_rows"], g_number)
+                action = "drawing_ref_conflict"
+        elif existing:
             target_key = existing["key"]
             app_pb = clean(existing["part_number"])
             own_g = clean(existing["g_number"]) or g_number
@@ -1191,6 +1222,10 @@ def _register_plan(con: sqlite3.Connection, parsed: dict) -> dict:
                     add_flag(target_key, f"Register PB {pb_number} maps to multiple G-numbers in the register: {mapped}.",
                              part["source_rows"], g_number)
                     action = "ambiguous_pb"
+            elif drawing_assembly_missing:
+                action = "assembly_not_in_app"
+            elif g_number.startswith(("KIT-", "ASM-")):
+                action = "new_kit_or_assembly"
             else:
                 plan["new_parts"].append({
                     "key": g_number, "part_number": pb_number, "g_number": g_number,
@@ -1202,16 +1237,15 @@ def _register_plan(con: sqlite3.Connection, parsed: dict) -> dict:
         for other_pb in part["real_pbs"][1:]:
             add_flag(target_key, f"Register PB {other_pb} differs from duplicate G {g_number} PB {pb_number}; "
                      f"using Register PB {pb_number}.", part["source_rows"], g_number)
-        if action != "ambiguous_pb" and g_number.startswith(("KIT-", "ASM-")) and \
-                not con.execute("SELECT 1 FROM assemblies WHERE upper(code)=? LIMIT 1", (g_number,)).fetchone():
+        if action not in ("ambiguous_pb", "assembly_not_in_app") and not drawing_assembly_missing and \
+                not existing_assembly and not existing and action in ("new_part", "new_kit_or_assembly") and \
+                g_number.startswith(("KIT-", "ASM-")):
             assembly_type = "KIT" if g_number.startswith("KIT-") else "ASSEMBLY"
             plan["new_assemblies"].append({
                 "code": g_number, "name": part["description"] or g_number,
                 "type": assembly_type, "drawing_ref": pb_number,
                 "source_rows": part["source_rows"],
             })
-            if action == "new_part":
-                action = "new_kit_or_assembly"
         plan["rows"].append({"g_number": g_number, "part_key": target_key, "action": action,
                              "changes": changes, "source_rows": part["source_rows"]})
 
@@ -1220,6 +1254,7 @@ def _register_plan(con: sqlite3.Connection, parsed: dict) -> dict:
         "new_kits_assemblies": len(plan["new_assemblies"]),
         "g_filled": len(plan["g_filled"]),
         "pb_filled": len(plan["pb_filled"]),
+        "drawing_refs_filled": len(plan["drawing_refs_filled"]),
         "flags": len(plan["flags"]),
     }
     return plan
@@ -2025,7 +2060,8 @@ def preview_register_workbook(path: str | Path, con: sqlite3.Connection) -> dict
     result = {"preview_id": preview_id, "mode": "part_register", "filename": Path(path).name,
               "counts": plan["counts"], "new_parts": plan["new_parts"],
               "new_kits_assemblies": plan["new_assemblies"], "g_filled": plan["g_filled"],
-              "pb_filled": plan["pb_filled"], "flags": plan["flags"], "rows": plan["rows"]}
+              "pb_filled": plan["pb_filled"], "drawing_refs_filled": plan["drawing_refs_filled"],
+              "flags": plan["flags"], "rows": plan["rows"]}
     PREVIEWS[preview_id] = {"path": str(path), "parsed": parsed, "plan": plan,
                             "result": result, "mode": "part_register"}
     return result
@@ -2153,6 +2189,9 @@ def commit_register_workbook(preview_id: str, con: sqlite3.Connection) -> dict:
             fields = update["fields"]
             con.execute(f"UPDATE parts SET {','.join(field+'=?' for field in fields)},updated=? WHERE key=?",
                         (*fields.values(), now(), update["key"]))
+        for update in plan["assembly_updates"]:
+            con.execute("UPDATE assemblies SET drawing_ref=? WHERE code=?",
+                        (update["drawing_ref"], update["code"]))
         for assembly in plan["new_assemblies"]:
             con.execute("""INSERT OR IGNORE INTO assemblies(code,name,type,drawing_ref)
                 VALUES(?,?,?,?)""",
@@ -4823,10 +4862,12 @@ async function previewMasterUpload(){
   if(data.mode==='part_register'){
    const counts=data.counts||{};
    const rows={new_parts:data.new_parts,new_kits_assemblies:data.new_kits_assemblies,
-    g_filled:data.g_filled,pb_filled:data.pb_filled,flags:data.flags,register_rows:data.rows};
+    g_filled:data.g_filled,pb_filled:data.pb_filled,drawing_refs_filled:data.drawing_refs_filled,
+    flags:data.flags,register_rows:data.rows};
    $('#preview').innerHTML=`<h4>Detected: Register_Part_Numbers workbook · ${esc(data.filename||file.name)}</h4>
     <p>${counts.new_parts||0} new parts · ${counts.new_kits_assemblies||0} new kits/assemblies ·
-    ${counts.g_filled||0} G filled · ${counts.pb_filled||0} PB filled · ${counts.flags||0} flags</p>
+    ${counts.g_filled||0} G filled · ${counts.pb_filled||0} PB filled ·
+    ${counts.drawing_refs_filled||0} drawing refs filled · ${counts.flags||0} flags</p>
     <details><summary>Register rows and flags</summary><pre>${esc(JSON.stringify(rows,null,2))}</pre></details>
     <button class="primary" data-action="commit-import">Commit register import</button>`;
    return;

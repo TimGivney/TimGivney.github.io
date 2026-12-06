@@ -1049,6 +1049,11 @@ class AssemblyBuilderTests(unittest.TestCase):
             ("G-CONFLICT", "APP-PB", "G-CONFLICT", "", ""),
             ("G-KEEP", "PB-KEEP", "G-KEEP", "Keep description", "Keep class"),
         ])
+        self.con.executemany("""INSERT INTO assemblies(code,name,type,drawing_ref)
+            VALUES(?,?,?,?)""", [
+            (" asm-existing ", "Existing assembly", "ASSEMBLY", ""),
+            ("ASM-CONFLICT", "Existing assembly conflict", "ASSEMBLY", "PB-OLD"),
+        ])
         self.con.commit()
 
         workbook = openpyxl.Workbook()
@@ -1067,14 +1072,19 @@ class AssemblyBuilderTests(unittest.TestCase):
         sheet.append(["G-DUP", "PB-SECOND", "Duplicate G", "C6", ""])
         sheet.append(["G-CONFLICT", "REGISTER-PB", "Conflict row", "C7", ""])
         sheet.append(["G-KEEP", "PB-KEEP", "Do not replace description", "Other class", ""])
+        sheet.append(["ASM-EXISTING", "PB-ASSEMBLY", "Existing assembly", "C8", ""])
+        sheet.append(["ASM-CONFLICT", "PB-NEW", "Conflict assembly", "C9", ""])
         path = Path(self.temp.name) / "register.xlsx"
         workbook.save(path)
 
         self.assertEqual(ab.detect_import_mode(path), "part_register")
         preview = ab.preview_register_workbook(path, self.con)
         self.assertEqual(preview["counts"], {
-            "new_parts": 3, "new_kits_assemblies": 1, "g_filled": 1, "pb_filled": 1, "flags": 3,
+            "new_parts": 2, "new_kits_assemblies": 1, "g_filled": 1, "pb_filled": 1,
+            "drawing_refs_filled": 1, "flags": 4,
         })
+        self.assertFalse(any(part["key"] in {"ASM-EXISTING", "ASM-CONFLICT"}
+                             for part in preview["new_parts"]))
         self.assertEqual(preview["new_parts"][0]["key"], "G-NEW")
         self.assertEqual(preview["new_kits_assemblies"][0]["type"], "KIT")
         self.assertEqual(len(preview["g_filled"]), 1)
@@ -1083,6 +1093,9 @@ class AssemblyBuilderTests(unittest.TestCase):
         self.assertTrue(any("differs from duplicate G G-DUP PB PB-FIRST" in flag["issue"]
                             for flag in preview["flags"]))
         self.assertTrue(any(flag["issue"] == "Register PB REGISTER-PB differs from app PB APP-PB"
+                            for flag in preview["flags"]))
+        self.assertTrue(any(flag["issue"] ==
+                            "Register drawing ref PB-NEW differs from app drawing ref PB-OLD"
                             for flag in preview["flags"]))
 
         result = ab.commit_register_workbook(preview["preview_id"], self.con)
@@ -1104,11 +1117,65 @@ class AssemblyBuilderTests(unittest.TestCase):
             "SELECT type,name,drawing_ref FROM assemblies WHERE code='KIT-NEW'").fetchone()),
             ("KIT", "New kit", "PB-KIT"))
         self.assertEqual(self.con.execute(
+            "SELECT drawing_ref FROM assemblies WHERE code=' asm-existing '").fetchone()[0],
+            "PB-ASSEMBLY")
+        self.assertEqual(self.con.execute(
+            "SELECT COUNT(*) FROM parts WHERE upper(trim(key)) IN ('ASM-EXISTING','ASM-CONFLICT')"
+        ).fetchone()[0], 0)
+        self.assertEqual(self.con.execute(
+            "SELECT COUNT(*) FROM parts p JOIN assemblies a ON upper(trim(p.key))=upper(trim(a.code))"
+        ).fetchone()[0], 0)
+        self.assertEqual(self.con.execute(
             "SELECT COUNT(*) FROM bom_lines WHERE assembly_code='KIT-NEW'").fetchone()[0], 0)
 
         second = ab.preview_register_workbook(path, self.con)
         self.assertEqual(second["counts"], {
-            "new_parts": 0, "new_kits_assemblies": 0, "g_filled": 0, "pb_filled": 0, "flags": 0,
+            "new_parts": 0, "new_kits_assemblies": 0, "g_filled": 0, "pb_filled": 0,
+            "drawing_refs_filled": 0, "flags": 0,
+        })
+
+    def test_drawing_register_fills_unique_g_skips_drawing_only_and_flags_missing_asm(self):
+        self.con.execute("""INSERT INTO parts(key,part_number,g_number)
+                            VALUES('PB362-A-8B','PB362-A-8B','')""")
+        self.con.commit()
+        workbook = openpyxl.Workbook()
+        sheet = workbook.active
+        sheet.title = "Master"
+        sheet.append(["Part Number", "Drawing Number", "Description", "2D Drawing\nRevision"])
+        sheet.append(["", "DWG-ONLY", "Drawing only", "A"])
+        sheet.append(["G7C34-0001-SS2", "PB362-A-8B", "Existing PB", "A"])
+        sheet.append(["G-DRAW-NEW", "PB-DRAW-NEW", "New drawing part", "A"])
+        sheet.append(["ASM-DRAW-MISSING", "PB-ASM-NEW", "Missing drawing assembly", "A"])
+        path = Path(self.temp.name) / "drawing-register.xlsx"
+        workbook.save(path)
+
+        self.assertEqual(ab.detect_import_mode(path), "part_register")
+        parsed = ab.parse_register_workbook(path)
+        self.assertEqual(parsed["format"], "drawing_register")
+        self.assertEqual([part["g_number"] for part in parsed["parts"]],
+                         ["G7C34-0001-SS2", "G-DRAW-NEW", "ASM-DRAW-MISSING"])
+        preview = ab.preview_register_workbook(path, self.con)
+        self.assertEqual(preview["counts"], {
+            "new_parts": 1, "new_kits_assemblies": 0, "g_filled": 1, "pb_filled": 0,
+            "drawing_refs_filled": 0, "flags": 1,
+        })
+        self.assertEqual(preview["new_parts"][0]["key"], "G-DRAW-NEW")
+        self.assertEqual(preview["flags"][0]["issue"], "Drawing register assembly not in app")
+        ab.commit_register_workbook(preview["preview_id"], self.con)
+        self.assertEqual(self.con.execute(
+            "SELECT g_number FROM parts WHERE key='PB362-A-8B'").fetchone()[0],
+            "G7C34-0001-SS2")
+        self.assertEqual(self.con.execute(
+            "SELECT g_number FROM parts WHERE key='G-DRAW-NEW'").fetchone()[0],
+            "G-DRAW-NEW")
+        self.assertEqual(self.con.execute(
+            "SELECT COUNT(*) FROM parts WHERE key='ASM-DRAW-MISSING'").fetchone()[0], 0)
+        self.assertEqual(self.con.execute(
+            "SELECT COUNT(*) FROM assemblies WHERE code='ASM-DRAW-MISSING'").fetchone()[0], 0)
+        second = ab.preview_register_workbook(path, self.con)
+        self.assertEqual(second["counts"], {
+            "new_parts": 0, "new_kits_assemblies": 0, "g_filled": 0, "pb_filled": 0,
+            "drawing_refs_filled": 0, "flags": 0,
         })
 
     def test_cost_duplicate_keeps_real_drawing_number_from_nonwinning_row(self):
