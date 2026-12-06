@@ -2385,12 +2385,12 @@ def master_workbook_export(con: sqlite3.Connection) -> bytes:
 
     bom_rows = []
     for row in con.execute("""SELECT b.assembly_code,b.item,b.qty,b.part_key,
-            COALESCE(NULLIF(p.part_number,''),NULLIF(b.part_number_raw,''),b.part_key),
-            b.description,b.material,b.section,b.notes FROM bom_lines b
+            COALESCE(NULLIF(p.part_number,''),NULLIF(b.part_number_raw,''),b.part_key),b.part_number_raw,
+            b.description,b.material,b.section,b.notes,b.sort FROM bom_lines b
             LEFT JOIN parts p ON p.key=b.part_key ORDER BY b.assembly_code,b.sort,b.id"""):
         bom_rows.append(list(row))
-    add_sheet("BOM", ["Assembly Code", "Item", "Qty", "Part Key", "Part Number", "Description", "Material",
-                      "Section", "Notes"], bom_rows)
+    add_sheet("BOM", ["Assembly Code", "Item", "Qty", "Part Key", "Part Number", "Part Number Raw",
+                      "Description", "Material", "Section", "Notes", "Sort"], bom_rows)
     flag_rows = [[row["assembly_code"], row["item"], row["issue"]] for row in con.execute(
         "SELECT assembly_code,item,issue FROM flags WHERE resolved=0 ORDER BY assembly_code,id")]
     flag_rows.extend([[finding["code"], finding["item"], finding["message"]]
@@ -2609,12 +2609,15 @@ def parse_master_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
             })
 
         headers, rows = table("BOM")
+        default_sort = defaultdict(int)
         for row in rows:
             code = clean(value(row, headers, "assembly code")).upper()
             if not code or not clean(value(row, headers, "item")) and not clean(value(row, headers, "part number")):
                 continue
             bom_part_key = clean(value(row, headers, "part key")).upper()
             part_number = clean(value(row, headers, "part number")).upper()
+            raw_part_number = clean(value(row, headers, "part number raw")) \
+                if "part number raw" in headers else part_number
             description = clean(value(row, headers, "description")).upper()
             if bom_part_key:
                 part = con.execute("SELECT key FROM parts WHERE upper(key)=?", (bom_part_key,)).fetchone()
@@ -2624,12 +2627,17 @@ def parse_master_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
                                       WHEN upper(g_number)=? THEN 1 WHEN upper(key)=? THEN 2 ELSE 3 END LIMIT 1""",
                                    (part_number, part_number, part_number, description, part_number, part_number)).fetchone()
             key = part["key"] if part else (bom_part_key or part_number or "")
+            sort_value = number(value(row, headers, "sort"))
+            if sort_value is None:
+                sort_value = default_sort[code]
+            sort_value = int(sort_value)
+            default_sort[code] = max(default_sort[code], sort_value + 1)
             parsed["bom"].append({"assembly_code": code, "item": clean(value(row, headers, "item")),
                 "qty": number(value(row, headers, "qty"), 0) or 0, "part_key": key,
                 "part_key_explicit": bool(bom_part_key),
-                "part_number_raw": part_number, "description": clean(value(row, headers, "description")),
+                "part_number_raw": raw_part_number, "description": clean(value(row, headers, "description")),
                 "material": clean(value(row, headers, "material")), "section": clean(value(row, headers, "section")) or "BUILD",
-                "notes": clean(value(row, headers, "notes"))})
+                "notes": clean(value(row, headers, "notes")), "sort": sort_value})
 
         headers, rows = table("Settings")
         parsed["settings"] = {clean(value(row, headers, "key")): value(row, headers, "value")
@@ -2685,7 +2693,7 @@ def preview_master_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
     for assembly in parsed["assemblies"]:
         existing = con.execute("SELECT * FROM assemblies WHERE code=?", (assembly["code"],)).fetchone()
         compare("assemblies", assembly["code"], assembly, dict(existing) if existing else None, assembly_fields)
-    current_bom = dict_rows(con.execute("""SELECT assembly_code,item,qty,part_key,part_number_raw,description,material,section,notes
+    current_bom = dict_rows(con.execute("""SELECT assembly_code,item,qty,part_key,part_number_raw,description,material,section,notes,sort
                                            FROM bom_lines ORDER BY assembly_code,sort,id"""))
     expected_bom = parsed["bom"]
     if len(current_bom) != len(expected_bom):
@@ -2695,8 +2703,8 @@ def preview_master_workbook(path: str | Path, con: sqlite3.Connection) -> dict:
         for index, (old, new) in enumerate(zip(current_bom, expected_bom)):
             diff = [{"field": field, "old": old.get(field), "new": new.get(field)}
                     for field in ("assembly_code", "item", "qty", "part_key", "part_number_raw",
-                                  "description", "material", "section", "notes")
-                    if (number(old.get(field)) != number(new.get(field)) if field == "qty" else
+                                  "description", "material", "section", "notes", "sort")
+                    if (number(old.get(field)) != number(new.get(field)) if field in ("qty", "sort") else
                         clean(old.get(field)) != clean(new.get(field)))]
             if diff:
                 changes.append({"table": "bom_lines", "key": str(index + 1), "changes": diff})
@@ -2776,11 +2784,13 @@ def commit_master_workbook(preview_id: str, con: sqlite3.Connection) -> dict:
                 con.execute(f"INSERT INTO assemblies({','.join(columns)}) VALUES({','.join('?' for _ in columns)})",
                             (assembly["code"], *values))
         incoming_bom = parsed["bom"]
-        current_bom = dict_rows(con.execute("""SELECT assembly_code,item,qty,part_key,part_number_raw,description,material,section,notes
+        current_bom = dict_rows(con.execute("""SELECT assembly_code,item,qty,part_key,part_number_raw,description,material,section,notes,sort
                                                FROM bom_lines ORDER BY assembly_code,sort,id"""))
         if len(current_bom) != len(incoming_bom) or any(
-                any(clean(a.get(k)) != clean(b.get(k)) for k in
-                    ("assembly_code", "item", "qty", "part_key", "part_number_raw", "description", "material", "section", "notes"))
+                any((number(a.get(k)) != number(b.get(k)) if k in ("qty", "sort") else
+                     clean(a.get(k)) != clean(b.get(k))) for k in
+                    ("assembly_code", "item", "qty", "part_key", "part_number_raw", "description",
+                     "material", "section", "notes", "sort"))
                 for a, b in zip(current_bom, incoming_bom)):
             con.execute("DELETE FROM bom_lines")
             for index, line in enumerate(incoming_bom):
@@ -2791,7 +2801,7 @@ def commit_master_workbook(preview_id: str, con: sqlite3.Connection) -> dict:
                 con.execute("""INSERT INTO bom_lines(assembly_code,item,qty,part_key,part_number_raw,description,
                     material,section,notes,sort) VALUES(?,?,?,?,?,?,?,?,?,?)""",
                     (line["assembly_code"], line["item"], line["qty"], line["part_key"], line["part_number_raw"],
-                     line["description"], line["material"], line["section"], line["notes"], index))
+                     line["description"], line["material"], line["section"], line["notes"], line["sort"]))
         for key, value in parsed["settings"].items():
             if key in COST_SETTINGS_DEFAULTS:
                 con.execute("INSERT INTO cost_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",

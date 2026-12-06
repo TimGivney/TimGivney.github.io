@@ -1616,9 +1616,9 @@ class AssemblyBuilderTests(unittest.TestCase):
         self.con.execute("""INSERT INTO assemblies(code,name,type,revision,web_rrp_aud,catalogue_rrp_aud)
                             VALUES('ASM-1','Pump','ASSEMBLY','A',500,550)""")
         self.con.execute("""INSERT INTO bom_lines(assembly_code,item,qty,part_key,part_number_raw,description,section,sort)
-          VALUES('ASM-1','1',2,'G-1','PB-1','Clamp','BUILD',0)""")
+          VALUES('ASM-1','1',2,'G-1','PB-OLD','Clamp','BUILD',7)""")
         self.con.execute("""INSERT INTO bom_lines(assembly_code,item,qty,part_key,part_number_raw,description,section,sort)
-          VALUES('ASM-1','2',1,'----','----','','BUILD',1)""")
+          VALUES('ASM-1','2',1,'----','----','','BUILD',13)""")
         self.con.commit()
         self.assertEqual(ab.safe_cell("-"), "-")
         self.assertEqual(ab.safe_cell("----  "), "----  ")
@@ -1628,6 +1628,20 @@ class AssemblyBuilderTests(unittest.TestCase):
         preview = ab.preview_master_workbook(path, self.con)
         self.assertEqual(preview["changes"], [])
         ab.commit_master_workbook(preview["preview_id"], self.con)
+        expected_bom = [tuple(row) for row in self.con.execute(
+            "SELECT assembly_code,item,qty,part_key,part_number_raw,description,material,section,notes,sort "
+            "FROM bom_lines ORDER BY assembly_code,sort,id")]
+        self.con.execute("DELETE FROM bom_lines")
+        self.con.commit()
+        restored = ab.preview_master_workbook(path, self.con)
+        self.assertTrue(any(row["table"] == "bom_lines" for row in restored["changes"]))
+        ab.commit_master_workbook(restored["preview_id"], self.con)
+        actual_bom = [tuple(row) for row in self.con.execute(
+            "SELECT assembly_code,item,qty,part_key,part_number_raw,description,material,section,notes,sort "
+            "FROM bom_lines ORDER BY assembly_code,sort,id")]
+        normalize_bom = lambda rows: [tuple("" if value is None else value for value in row) for row in rows]
+        self.assertEqual(normalize_bom(actual_bom), normalize_bom(expected_bom))
+        self.assertEqual(ab.preview_master_workbook(path, self.con)["changes"], [])
         self.assertEqual(self.con.execute("SELECT local_supply FROM parts WHERE key='G-1'").fetchone()[0], 1)
         self.assertEqual(self.con.execute("SELECT catalogue_rrp_aud FROM parts WHERE key='G-1'").fetchone()[0], 42)
         self.assertEqual(self.con.execute(
