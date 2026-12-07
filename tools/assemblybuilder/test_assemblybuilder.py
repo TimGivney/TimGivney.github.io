@@ -301,6 +301,92 @@ class AssemblyBuilderTests(unittest.TestCase):
         self.assertAlmostEqual(next(block["value_after"] for block in us["blocks"]
                                     if block["type"] == "markup"), 150)
 
+    def test_master_duty_exemption_applies_only_to_australia(self):
+        self.con.execute("""INSERT INTO parts(key,part_number,exw_cny,weight_kg,duty_exempt)
+                            VALUES('P-AU-EXEMPT','P-AU-EXEMPT',100,1,1)""")
+        self.con.commit()
+
+        au = ab.evaluate_cost_product(self.con, "P-AU-EXEMPT", "part", "AU")
+        us = ab.evaluate_cost_product(self.con, "P-AU-EXEMPT", "part", "US")
+        self.assertEqual((au["duty_pct"], au["duty_source"]), (0, "exempt"))
+        self.assertEqual((us["duty_pct"], us["duty_source"]), (48, "destination"))
+
+        self.con.execute("""INSERT INTO product_dest_duty(product_code,destination,duty_pct)
+                            VALUES('P-AU-EXEMPT','US',0)""")
+        self.con.commit()
+        us_product_exempt = ab.evaluate_cost_product(self.con, "P-AU-EXEMPT", "part", "US")
+        self.assertEqual((us_product_exempt["duty_pct"], us_product_exempt["duty_source"]),
+                         (0, "product"))
+
+    def test_master_landed_and_freight_overrides_are_australia_only(self):
+        self.con.execute("""INSERT INTO parts(key,part_number,exw_cny,weight_kg,duty_exempt,
+                            po_value_usd_override,landed_checkpoint_usd_override,landed_usd_override,
+                            freight_usd_override)
+                            VALUES('P-AU-OVERRIDE','P-AU-OVERRIDE',100,1,1,123,300,456,99)""")
+        self.con.commit()
+
+        au = ab.evaluate_cost_product(self.con, "P-AU-OVERRIDE", "part", "AU")
+        us = ab.evaluate_cost_product(self.con, "P-AU-OVERRIDE", "part", "US")
+        self.assertEqual(au["po_value_usd"], 123)
+        self.assertEqual(au["checkpoints"]["Landed"], 300)
+        self.assertEqual(au["landed_usd"], 456)
+        self.assertEqual(next(block["override"]["override_value"] for block in au["blocks"]
+                              if block["type"] == "freight_kg"), 99)
+        self.assertEqual(us["duty_pct"], 48)
+        self.assertEqual(us["duty_source"], "destination")
+        self.assertNotEqual(us["po_value_usd"], 123)
+        self.assertNotEqual(us["checkpoints"]["Landed"], 300)
+        self.assertNotEqual(us["landed_usd"], 456)
+        self.assertEqual(us["landed_usd"], us["checkpoints"]["Total landed"])
+        self.assertIsNone(us["blocks"][next(index for index, block in enumerate(us["blocks"])
+                                           if block["type"] == "freight_kg")]["override"])
+        self.assertTrue(us["au_sheet_overrides_ignored"])
+        self.assertFalse(au["au_sheet_overrides_ignored"])
+
+    def test_assembly_reference_and_typed_overrides_are_australia_only(self):
+        self.con.execute("""INSERT INTO assemblies(code,name,type,exw_cny,weight_kg,duty_exempt,
+                            reference_landed_usd,po_value_usd_override,landed_checkpoint_usd_override)
+                            VALUES('ASM-AU-OVERRIDE','Assembly override','ASSEMBLY',100,1,1,
+                                   952,125,300)""")
+        self.con.commit()
+
+        au = ab.evaluate_cost_product(self.con, "ASM-AU-OVERRIDE", "assembly", "AU")
+        us = ab.evaluate_cost_product(self.con, "ASM-AU-OVERRIDE", "assembly", "US")
+        self.assertEqual(au["po_value_usd"], 125)
+        self.assertEqual(au["checkpoints"]["Landed"], 300)
+        self.assertEqual(au["landed_usd"], 952)
+        self.assertEqual(us["duty_pct"], 48)
+        self.assertEqual(us["duty_source"], "destination")
+        self.assertNotEqual(us["po_value_usd"], 125)
+        self.assertNotEqual(us["checkpoints"]["Landed"], 300)
+        self.assertNotEqual(us["landed_usd"], 952)
+        self.assertEqual(us["landed_usd"], us["checkpoints"]["Total landed"])
+        self.assertIsNone(us["reference_landed_usd"])
+        self.assertTrue(us["au_sheet_overrides_ignored"])
+
+    def test_cost_dashboard_rows_flag_ignored_australia_overrides(self):
+        self.con.execute("""INSERT INTO parts(key,part_number,exw_cny,duty_exempt,freight_usd_override)
+                            VALUES('P-AU-FLAG','P-AU-FLAG',100,1,5)""")
+        self.con.commit()
+
+        au = next(row for row in ab.cost_dashboard_rows(self.con, "part", "AU") if row["code"] == "P-AU-FLAG")
+        us = next(row for row in ab.cost_dashboard_rows(self.con, "part", "US") if row["code"] == "P-AU-FLAG")
+        eu = next(row for row in ab.cost_dashboard_rows(self.con, "part", "EU") if row["code"] == "P-AU-FLAG")
+        self.assertFalse(au["au_sheet_overrides_ignored"])
+        self.assertTrue(us["au_sheet_overrides_ignored"])
+        self.assertTrue(eu["au_sheet_overrides_ignored"])
+
+    def test_cost_dashboard_table_columns_follow_data_order_and_fit_small_viewports(self):
+        source = Path(ab.__file__).read_text()
+        self.assertIn("const columnSpecs=[{field:'image'", source)
+        self.assertIn("<th data-field=\"${column.field}\"", source)
+        self.assertIn("<td data-field=\"image\">${imageMarkup", source)
+        self.assertIn("data-show-extra=\"${showMore?'1':'0'}\"", source)
+        self.assertIn("More columns", source)
+        self.assertIn("AU sheet figure ignored", source)
+        self.assertIn(".cost-dashboard-table{table-layout:fixed;width:100%;min-width:0;font-size:11px}", source)
+        self.assertIn("setTimeout(()=>render().catch(error),0)", source)
+
     def test_non_china_origin_uses_origin_fx_and_route_settings(self):
         self.con.execute("INSERT OR REPLACE INTO fx_usd(currency,usd_per_unit,updated) VALUES('ZAR',0.05,'test')")
         self.con.execute("""INSERT INTO parts(key,part_number,description,origin,origin_currency,origin_cost,weight_kg)
@@ -522,6 +608,7 @@ class AssemblyBuilderTests(unittest.TestCase):
         self.assertAlmostEqual(assembly["po_value_usd"], expected_po)
         self.assertAlmostEqual(assembly["landed_usd"], expected_landed * 1.10)
         self.assertTrue(assembly["fallback_from_bom"])
+
         assembly_dashboard = next(row for row in ab.cost_dashboard_rows(self.con, "assembly", "AU")
                                   if row["code"] == "ASM-ROLL")
         self.assertIsNone(assembly_dashboard["china_price_usd"])
@@ -663,6 +750,7 @@ class AssemblyBuilderTests(unittest.TestCase):
             self.assertEqual(status, 200)
             result = json.loads(content)["result"]
             self.assertAlmostEqual(result["landed_usd"], 10 * 0.1503)
+
             status, _ = self.request(base, "POST", "/api/cost-input",
                                      {"scope": "part", "code": "PB-API", "field": "exw_cny", "value": 20},
                                      {"Content-Type": "application/json", "X-PB-App": "1"})

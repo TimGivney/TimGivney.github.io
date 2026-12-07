@@ -698,9 +698,11 @@ def evaluate_cost_product(con: sqlite3.Connection, code: str, scope: str = "part
                product.get("origin_cost") is not None and bool(origin_currency)) \
         if scope in ("part", "assembly") else True
     duty_pct, duty_source = resolve_cost_duty(
-        con, code, destination, origin, clean(product.get("hs_code")), bool(product.get("duty_exempt")))
+        con, code, destination, origin, clean(product.get("hs_code")),
+        bool(product.get("duty_exempt")) if destination == "AU" else False)
     if local_supply:
         duty_pct, duty_source = 0.0, "local"
+    au_reference_landed = product.get("reference_landed_usd") if destination == "AU" else None
     override_scope = scope if scope in ("part", "kit") else "assembly"
     override_choices = {row["checkpoint"]: bool(row["use_calculated"])
                         for row in con.execute("""SELECT checkpoint,use_calculated FROM cost_override_choices
@@ -788,7 +790,8 @@ def evaluate_cost_product(con: sqlite3.Connection, code: str, scope: str = "part
                 elif tool and moq:
                     running += tool * (1 + setting_value("tooling_markup_pct") / 100) * rate / moq
             elif kind == "freight_kg":
-                freight_override = number(product.get("freight_usd_override")) if scope == "part" else None
+                freight_override = number(product.get("freight_usd_override")) \
+                    if scope == "part" and destination == "AU" else None
                 calculated = (number(product.get("weight_kg"), 0) or 0) * setting_value("freight_usd_per_kg")
                 if freight_override is not None:
                     running += freight_override
@@ -805,9 +808,9 @@ def evaluate_cost_product(con: sqlite3.Connection, code: str, scope: str = "part
                 override_field = {"PO value": "po_value_usd_override",
                                   "Landed": "landed_checkpoint_usd_override",
                                   "Total landed": "landed_usd_override"}.get(name)
-                override_value = product.get(override_field) if override_field else None
-                if name == "Total landed" and scope == "assembly" and product.get("reference_landed_usd") is not None:
-                    override_value = product["reference_landed_usd"]
+                override_value = product.get(override_field) if override_field and destination == "AU" else None
+                if name == "Total landed" and scope == "assembly" and au_reference_landed is not None:
+                    override_value = au_reference_landed
                 checkpoint_value = running
                 if override_value is not None:
                     calculated_value = running
@@ -904,7 +907,6 @@ def evaluate_cost_product(con: sqlite3.Connection, code: str, scope: str = "part
                         "currency_after": running_currency, "value_after": running,
                         "fx_multiplier": fx_multiplier, "override": override_info})
 
-    local_supply = bool(product.get("local_supply")) or origin == destination
     europe_rates_unset = destination == "EU" and not con.execute(
         "SELECT 1 FROM destination_overrides WHERE destination='EU' LIMIT 1").fetchone()
     if scope in ("part", "assembly") and not has_exw and not local_supply:
@@ -928,20 +930,20 @@ def evaluate_cost_product(con: sqlite3.Connection, code: str, scope: str = "part
 
     assembly_reference_aud = None
     margin_cost_aud = landed_aud
-    if scope == "assembly" and product.get("reference_landed_usd") is not None:
+    if scope == "assembly" and au_reference_landed is not None:
         assembly_rate = setting_value("assembly_aud_rate")
-        assembly_reference_aud = float(product["reference_landed_usd"]) / assembly_rate \
+        assembly_reference_aud = float(au_reference_landed) / assembly_rate \
             if assembly_rate else None
         margin_cost_aud = total_usd / assembly_rate if total_usd is not None and assembly_rate else None
-    elif scope == "kit" and product.get("reference_landed_usd") is not None:
+    elif scope == "kit" and au_reference_landed is not None:
         usd_per_aud = fx.get("AUD")
-        assembly_reference_aud = float(product["reference_landed_usd"]) / usd_per_aud \
+        assembly_reference_aud = float(au_reference_landed) / usd_per_aud \
             if usd_per_aud else None
         margin_cost_aud = assembly_reference_aud
     reference_margin_active = (
-        scope == "assembly" and product.get("reference_landed_usd") is not None and
+        scope == "assembly" and au_reference_landed is not None and
         not override_choices.get("Total landed", False)
-    ) or (scope == "kit" and product.get("reference_landed_usd") is not None)
+    ) or (scope == "kit" and au_reference_landed is not None)
     if unpriced:
         landed_aud = None
         if not reference_margin_active:
@@ -979,6 +981,13 @@ def evaluate_cost_product(con: sqlite3.Connection, code: str, scope: str = "part
                            if web_rrp is not None else None, None)
         unpriced = False
         missing_reason = ""
+    au_sheet_overrides_ignored = destination != "AU" and (
+        bool(product.get("duty_exempt")) or
+        any(number(product.get(field)) is not None for field in (
+            "po_value_usd_override", "landed_checkpoint_usd_override", "landed_usd_override",
+            "freight_usd_override")) or
+        (scope in ("assembly", "assembly_bom", "kit") and product.get("reference_landed_usd") is not None)
+    )
     result = {"code": code, "scope": scope, "destination": destination, "product": product,
               "blocks": results, "checkpoints": checkpoints, "po_value_usd": checkpoints.get("PO value"),
               "landed_usd": total_usd, "landed_aud": landed_aud, "rrp_usd": rrp_usd,
@@ -991,15 +1000,16 @@ def evaluate_cost_product(con: sqlite3.Connection, code: str, scope: str = "part
               "profit_usd": profit_usd, "sheet_profit_usd": profit_usd,
               "sheet_margin_pct": sheet_web.get("margin_pct"),
               "assembly_reference_aud": assembly_reference_aud,
-              "kit_reference_landed_usd": product.get("reference_landed_usd") if scope == "kit" else None,
+              "kit_reference_landed_usd": au_reference_landed if scope == "kit" else None,
               "kit_contents_landed_usd": checkpoints.get("Kit contents") if scope == "kit" else None,
               "kit_labour_delta_usd": (total_usd - checkpoints.get("Kit contents"))
               if scope == "kit" and total_usd is not None and checkpoints.get("Kit contents") is not None else None,
               "target_margin_pct": settings_target, "unpriced": unpriced, "local_supply": local_supply,
+              "au_sheet_overrides_ignored": bool(au_sheet_overrides_ignored),
               "origin": origin, "origin_currency": origin_currency, "duty_pct": duty_pct,
               "duty_source": duty_source, "europe_rates_unset": bool(europe_rates_unset),
               "missing_reason": missing_reason, "missing": list(dict.fromkeys(missing)),
-              "reference_landed_usd": product.get("reference_landed_usd"),
+              "reference_landed_usd": au_reference_landed,
               "fallback_from_bom": False, "calculated_scope": scope}
     reference = result["reference_landed_usd"]
     if reference not in (None, 0) and total_usd is not None:
@@ -4809,6 +4819,7 @@ def cost_dashboard_rows(con: sqlite3.Connection, kind: str, destination: str,
                      "origin_currency": result.get("origin_currency") or product.get("origin_currency") or "",
                      "duty_pct": result.get("duty_pct"),
                      "duty_source": result.get("duty_source") or "default",
+                     "au_sheet_overrides_ignored": result.get("au_sheet_overrides_ignored", False),
                      "missing_reason": result.get("missing_reason") or "",
                      "contributions": contributions, "image_code": product["code"],
                      "has_image": product_image_available(con, product["code"]),
@@ -5174,12 +5185,52 @@ document.addEventListener('click',event=>{const el=event.target.closest('[data-a
 document.addEventListener('input',event=>{const el=event.target;if(el.id==='cost-product-search'){window.costSearch=el.value;const host=document.querySelector('.cost-picker-strip');if(host){const query=el.value.toLowerCase();host.querySelectorAll('.cost-product-v4').forEach(card=>card.hidden=!card.textContent.toLowerCase().includes(query))}}else if(el.matches('[data-action="part-search"]')){window.partSearch=el.value;partsView()}else if(el.matches('[data-action="assembly-list-search"]')){window.assemblyListSearch=el.value;assemblyView()}else if(el.matches('[data-action="order-search"]')){window.asmFilter=el.value;orderView()}else if(el.matches('[data-action="dashboard-search"]')){window.dashboardSearch=el.value;dashboardView()}});
 document.addEventListener('change',event=>{const el=event.target;if(el.matches('[data-action="cost-use-calculated"]'))api('cost-override',json('POST',{code:window.costCode,scope:window.costFlowScope,checkpoint:el.dataset.checkpoint,use_calculated:el.checked})).then(costingView).catch(error);else if(el.matches('[data-action="cost-product-input"]')){const scope=window.costFlowScope==='assembly_bom'?'assembly':window.costFlowScope;api('cost-input',json('POST',{scope,code:window.costCode,field:el.dataset.field,value:el.value})).then(costingView).catch(error)}else if(el.matches('[data-action="review-show-info"]')){window.reviewShowInfo=el.checked;window.reviewIndex=0;bomCheckView()}else if(el.matches('[data-action="review-show-accepted"]')){window.showAccepted=el.checked;bomCheckView()}else if(el.matches('[data-action="review-filter-code"]')){window.checkCode=el.value;bomCheckView()}else if(el.matches('[data-action="review-filter-severity"]')){window.checkSeverity=el.value;bomCheckView()}else if(el.matches('[data-action="set-qty"]'))setQty(el.dataset.code,0,el.value);else if(el.id==='overage'){window.overage=el.value;orderView()}else if(el.id==='order-ref')window.orderRef=el.value;else if(el.id==='order-recipient')window.recipient=el.value});
 document.addEventListener('click',event=>{const el=event.target.closest('[data-action]');if(!el)return;const a=el.dataset.action;if(a==='open-cost-flow-row'){event.stopImmediatePropagation();openCost(el.dataset.code,el.dataset.scope);return}if(a==='dashboard-filter'){window.dashboardFilter=el.dataset.filter;dashboardView()}else if(a==='cost-dashboard-kind'){window.costDashboardKind=el.dataset.kind;costDashboardView()}else if(a==='cost-dashboard-destination'){window.costDashboardDestination=el.value;costDashboardView()}else if(a==='cost-dashboard-group'){window.costDashboardGroup=el.value;costDashboardView()}else if(a==='cost-dashboard-below'){window.costDashboardBelow=el.checked;costDashboardView()}else if(a==='cost-dashboard-unpriced'){window.costDashboardUnpriced=el.checked;costDashboardView()}else if(a==='sort-cost-dashboard'){window.costDashboardSort=el.dataset.sort;window.costDashboardDirection=(window.costDashboardDirection||1)*-1;costDashboardView()}else if(a==='assembly-list-filter'){window.assemblyListFilter=el.dataset.filter;assemblyView()}else if(a==='order-filter'){window.orderFilter=el.dataset.filter;orderView()}else if(a==='part-search'){window.partSearch=el.value;partsView()}else if(a==='sort-parts'){window.partSort=el.dataset.sort;window.partSortDirection=(window.partSortDirection||1)*-1;partsView()}else if(a==='sort-assemblies'){window.assemblySort=el.dataset.sort;window.assemblySortDirection=(window.assemblySortDirection||1)*-1;assemblyView()}else if(a==='review-type'){window.checkType=window.checkType===el.dataset.type?'':el.dataset.type;window.reviewIndex=0;bomCheckView()}else if(a==='accept-review-group')acceptReviewGroup(el.dataset.type).catch(error);else if(a==='review-next'||a==='review-skip')reviewMove(1);else if(a==='review-prev')reviewMove(-1);else if(a==='review-set-revision')setBOMRevision(el.dataset.code,el.dataset.revision).catch(error);else if(a==='review-delete-empty')deleteLine(el.dataset.lineId).then(bomCheckView).catch(error);else if(a==='review-open-costing')openCost(el.dataset.code,'part');else if(a==='preview-master-upload')previewMasterUpload();else if(a==='commit-import')commitImportV4();else if(a==='folder-import')folderImportPreview(el);else if(a==='preview-images')previewImagesUpload();else if(a==='save-watched')saveWatchedFolders();else if(a==='refresh-watched')refreshWatchedFolders();else if(a==='save-data-dir')saveDataDirectory();else if(a==='show-all-raw')dataView(true);else if(a==='show-less-raw')dataView(false);else if(a==='flush-data')flushAll();else if(a==='save-order')saveOrder();else if(a==='load-order')loadOrder();else if(a==='export-order')downloadOrderExcel();else if(a==='download-pack')downloadPack();else if(a==='map-folder-file'){const select=document.querySelector(`[data-folder-path="${CSS.escape(el.dataset.path)}"]`),assembly=select?.value||el.dataset.suggested;if(!assembly)return alert('Choose an assembly');api('folder-map',json('POST',{path:el.dataset.path,assembly_code:assembly})).then(refreshWatchedFolders).catch(error)}});
-function start(){document.querySelector('main').style.margin='0 auto';const originalAssemblyDetail=assemblyDetail,originalPreview=previewDrawingUpdate,originalManual=manualDrawingSetup;assemblyDetail=async code=>{tab='ASSEMBLIES';nav();return originalAssemblyDetail(code)};previewDrawingUpdate=async args=>{tab='ASSEMBLIES';nav();args.approved_by=args.approved_by||localStorage.getItem('ab-approved-by')||'TG';localStorage.setItem('ab-approved-by',args.approved_by);window.dwgPreviewArgs=args;await originalPreview(args);const confirm=document.querySelector('[data-action="confirm-dwg"]');if(confirm){const form=document.createElement('section');form.className='card';form.innerHTML=`<label>Revision History summary<textarea id="dwg-summary">${esc(args.history_description||'')}</textarea></label><label>Approver initials <input id="dwg-approved" class="field" value="${esc(args.approved_by)}"></label><button data-action="refresh-dwg-preview">Update preview</button>`;confirm.parentElement.before(form)}};manualDrawingSetup=async args=>{tab='ASSEMBLIES';nav();return originalManual(args)};document.addEventListener('click',event=>{if(event.target.closest('[data-action="refresh-dwg-preview"]')){const args={...window.dwgPreviewArgs,history_description:$('#dwg-summary').value,approved_by:$('#dwg-approved').value||'TG'};localStorage.setItem('ab-approved-by',args.approved_by);previewDrawingUpdate(args).catch(error)}});render().catch(error)}start();
+function start(){document.querySelector('main').style.margin='0 auto';const originalAssemblyDetail=assemblyDetail,originalPreview=previewDrawingUpdate,originalManual=manualDrawingSetup;assemblyDetail=async code=>{tab='ASSEMBLIES';nav();return originalAssemblyDetail(code)};previewDrawingUpdate=async args=>{tab='ASSEMBLIES';nav();args.approved_by=args.approved_by||localStorage.getItem('ab-approved-by')||'TG';localStorage.setItem('ab-approved-by',args.approved_by);window.dwgPreviewArgs=args;await originalPreview(args);const confirm=document.querySelector('[data-action="confirm-dwg"]');if(confirm){const form=document.createElement('section');form.className='card';form.innerHTML=`<label>Revision History summary<textarea id="dwg-summary">${esc(args.history_description||'')}</textarea></label><label>Approver initials <input id="dwg-approved" class="field" value="${esc(args.approved_by)}"></label><button data-action="refresh-dwg-preview">Update preview</button>`;confirm.parentElement.before(form)}};manualDrawingSetup=async args=>{tab='ASSEMBLIES';nav();return originalManual(args)};document.addEventListener('click',event=>{if(event.target.closest('[data-action="refresh-dwg-preview"]')){const args={...window.dwgPreviewArgs,history_description:$('#dwg-summary').value,approved_by:$('#dwg-approved').value||'TG'};localStorage.setItem('ab-approved-by',args.approved_by);previewDrawingUpdate(args).catch(error)}});setTimeout(()=>render().catch(error),0)}start();
 const costOriginBase=costingView;
 costingView=async function(){await costOriginBase();const code=window.costCode||'',scope=window.costScope||'part',destination=document.querySelector('[data-action="cost-flow-destination"]')?.value||document.querySelector('#cost-destination')?.value||'AU';if(!code)return;const data=await api('cost-flow?'+new URLSearchParams({code,scope,destination})),result=data.result||{},product=result.product||{},host=document.querySelector('.cost-flow-layout');if(!host)return;document.querySelector('#cost-origin-card')?.remove();const fields=['paint_hours','paint_rate_cny','paint_material_cny','paint_tools_cny'],paint=scope==='assembly'||scope==='kit'?`<h4>Painting (CNY)</h4>${fields.map(field=>`<label class="toolbar">${field.replaceAll('_',' ')}<input class="field sm" type="number" step="0.01" data-action="origin-cost-input" data-field="${field}" value="${esc(product[field]??0)}"></label>`).join('')}`:'';host.insertAdjacentHTML('afterbegin',`<section class="card" id="cost-origin-card"><h3>Origin and destination duties</h3><label class="toolbar">Origin <input class="field sm" data-action="origin-cost-input" data-field="origin" value="${esc(product.origin||'CN')}"></label><label class="toolbar">Origin currency <input class="field sm" data-action="origin-cost-input" data-field="origin_currency" value="${esc(product.origin_currency||'')}"></label><label class="toolbar">Origin cost <input class="field sm" type="number" step="0.01" data-action="origin-cost-input" data-field="origin_cost" value="${esc(product.origin_cost??'')}"></label><p class="muted">Duty: ${fmt(result.duty_pct)}% · ${esc(result.duty_source||'default')}</p><h4>Product duty overrides</h4>${['AU','US','EU'].map(dest=>{const entry=(data.product_duties||[]).find(row=>row.destination===dest);return `<label class="toolbar">${dest}<input class="field sm" type="number" min="0" step="0.01" data-action="product-duty-input" data-destination="${dest}" value="${esc(entry?.duty_pct??'')}" placeholder="Inherited"></label>`}).join('')}${paint}</section>`)}
 document.addEventListener('change',event=>{const el=event.target;if(el.dataset.action==='origin-cost-input'){event.stopImmediatePropagation();const scope=window.costScope==='assembly_bom'?'assembly':window.costScope||'part';api('cost-input',json('POST',{scope,code:window.costCode,field:el.dataset.field,value:el.value})).then(costingView).catch(error)}else if(el.dataset.action==='product-duty-input'){event.stopImmediatePropagation();api('product-duty',json('POST',{product_code:window.costCode,destination:el.dataset.destination,duty_pct:el.value===''?null:el.value})).then(costingView).catch(error)}},true);
 const costOriginDashboardBase=costDashboardView;
 costDashboardView=async function(){await costOriginDashboardBase();const kind=window.costDashboardKind||'part',destination=window.costDashboardDestination||'AU',data=await api('cost-dashboard?'+new URLSearchParams({kind,destination}));if(data.europe_rates_unset){const heading=document.querySelector('#app h2');heading?.insertAdjacentHTML('afterend','<p class="status-pill status-amber">Europe rates not set</p>')}for(const row of data.rows||[]){const tr=[...document.querySelectorAll('.cost-dashboard-table tbody tr[data-code]')].find(item=>item.dataset.code===row.code);const cell=tr?.cells[2];if(!cell)continue;cell.insertAdjacentHTML('beforeend',`<br><small class="muted">Origin ${esc(row.origin||'CN')} · Duty ${fmt(row.duty_pct)}% (${esc(row.duty_source||'default')})</small>`)}};
+if(!document.getElementById('cost-dashboard-layout-style')){const style=document.createElement('style');style.id='cost-dashboard-layout-style';style.textContent=`
+.cost-dashboard-table{table-layout:fixed;width:100%;min-width:0;font-size:11px}
+.cost-dashboard-table th,.cost-dashboard-table td{padding:5px 4px;white-space:normal;overflow-wrap:anywhere;line-height:1.2}
+.cost-dashboard-table th[data-field="image"],.cost-dashboard-table td[data-field="image"]{width:56px}
+.cost-dashboard-table th[data-field="image"]{white-space:nowrap}
+.cost-dashboard-table th[data-field="code"],.cost-dashboard-table td[data-field="code"]{width:112px}
+.cost-dashboard-table th[data-field="description"],.cost-dashboard-table td[data-field="description"]{width:175px}
+.cost-dashboard-table th[data-field="contributions"],.cost-dashboard-table td[data-field="contributions"]{width:96px}
+.cost-dashboard-table th[data-field$="_usd"],.cost-dashboard-table td[data-field$="_usd"],.cost-dashboard-table th[data-field$="_aud"],.cost-dashboard-table td[data-field$="_aud"],.cost-dashboard-table th[data-field$="_pct"],.cost-dashboard-table td[data-field$="_pct"]{text-align:right;font-variant-numeric:tabular-nums}
+.cost-dashboard-table .cost-dash-extra{display:none}
+.cost-dashboard-table[data-show-extra="1"] .cost-dash-extra{display:table-cell}
+.cost-dashboard-table .cost-dash-bar{width:100%;min-width:70px}
+.cost-dashboard-table .cost-dash-hint{display:block;margin-top:3px;font-size:10px;line-height:1.15}
+`;document.head.append(style)}
+async function costDashboardViewCorrected(){
+ const kind=window.costDashboardKind||'part',destination=window.costDashboardDestination||'AU',groupBy=window.costDashboardGroup||'',below=!!window.costDashboardBelow,unpriced=!!window.costDashboardUnpriced,showMore=!!window.costDashboardMoreColumns;
+ const query=new URLSearchParams({kind,destination,group_by:groupBy,below_target:below?'1':'0',unpriced:unpriced?'1':'0'}),data=await api('cost-dashboard?'+query),rows=data.rows||[],sort=window.costDashboardSort||'code',direction=window.costDashboardDirection||1;
+ rows.sort((a,b)=>((typeof a[sort]==='number'&&typeof b[sort]==='number')?a[sort]-b[sort]:String(a[sort]??'').localeCompare(String(b[sort]??'')))*direction);
+ const fields=[['po_value_usd','PO value USD'],['landed_usd','Total landed USD'],['landed_aud','Landed AUD'],['rrp_aud','Calc RRP AUD'],['web_rrp_aud','Web RRP AUD (catalogue)'],['sheet_web_rrp_aud','Sheet RRP AUD'],['retained_margin_pct','Margin %'],['tier1_margin_pct','Tier 1'],['tier2_margin_pct','Tier 2']],visible=new Set(['po_value_usd','landed_usd','landed_aud','web_rrp_aud','retained_margin_pct']),colors=['#2876b8','#48a16b','#ddaa3a','#8a6bc1','#d57b53','#4a9da0'];
+ const columnSpecs=[{field:'image',label:'Image'},{field:'code',label:'Code',sort:'code'},{field:'description',label:'Description',sort:'description'},...(kind==='assembly'?[{field:'china_price_usd',label:'China price',sort:'china_price_usd',extra:true},{field:'bom_rollup_usd',label:'BOM roll-up',sort:'bom_rollup_usd',extra:true},{field:'your_figure_usd',label:'Your figure',sort:'your_figure_usd',extra:true}]:[]),...fields.map(([field,label])=>({field,label,sort:field,extra:!visible.has(field)})),{field:'contributions',label:'Contributions'}];
+ const header=columnSpecs.map(column=>`<th data-field="${column.field}"${column.extra?' class="cost-dash-extra"':''}${column.sort?` data-action="sort-cost-dashboard" data-sort="${column.sort}"`:''}>${column.label}</th>`).join('');
+ let lastGroup='';
+ const body=rows.map(row=>{
+  const group=groupBy?(row[groupBy]||'Unassigned'):'',groupRow=group&&group!==lastGroup?`<tr><th colspan="${columnSpecs.length}">${esc(group)}</th></tr>`:'';
+  lastGroup=group;
+  const total=(row.contributions||[]).reduce((sum,item)=>sum+Math.max(0,Number(item.usd)||0),0)||1,bar=(row.contributions||[]).map((item,index)=>Number(item.usd)>0?`<span title="${esc(item.label)} · USD ${Number(item.usd).toLocaleString('en-AU',{maximumFractionDigits:2})}" style="width:${Math.max(1,item.usd/total*100)}%;background:${colors[index%colors.length]}"></span>`:'').join('');
+  const money=value=>value==null?'<span class="muted">—</span>':Number(value).toLocaleString('en-AU',{maximumFractionDigits:2}),margin=value=>row.web_rrp_aud==null?'<span class="muted">Not sold separately</span>':value==null?'<span class="muted">—</span>':Number(value).toLocaleString('en-AU',{maximumFractionDigits:1})+'%';
+  const description=`${esc(row.description)}${row.catalogue_price_differs?'<span class="status-pill status-amber cost-dash-hint">catalogue price differs from sheet</span>':''}${row.au_sheet_overrides_ignored&&destination!=='AU'?'<span class="status-pill status-amber cost-dash-hint">AU sheet figure ignored</span>':''}<small class="muted cost-dash-hint">Origin ${esc(row.origin||'CN')} · Duty ${money(row.duty_pct)}% (${esc(row.duty_source||'default')})</small>`;
+  const productCells=`<td data-field="image">${imageMarkup(row,'cost-thumb')}</td><td data-field="code">${esc(row.code)}</td><td data-field="description">${description}</td>`;
+  const assemblyCells=kind==='assembly'?`<td data-field="china_price_usd" class="cost-dash-extra">${money(row.china_price_usd)}</td><td data-field="bom_rollup_usd" class="cost-dash-extra">${row.bom_rollup_no_bom?'<span class="muted">No BOM</span>':row.bom_rollup_unpriced?'<span class="muted">Unpriced</span>':money(row.bom_rollup_usd)}</td><td data-field="your_figure_usd" class="cost-dash-extra">${money(row.your_figure_usd)}</td>`:'';
+  const valueCells=fields.map(([field])=>{const extra=visible.has(field)?'':' class="cost-dash-extra"',local= row.local_supply&&['landed_usd','landed_aud'].includes(field),unpricedCost=row.unpriced&&['landed_usd','landed_aud'].includes(field),content=local?'<span class="muted">Local supply</span>':unpricedCost?'<span class="muted">Unpriced</span>':field.includes('margin')?margin(row[field]):field==='web_rrp_aud'&&row[field]==null?'<span class="muted">Not sold separately</span>':money(row[field]);return `<td data-field="${field}"${extra}>${content}</td>`}).join('');
+  const contributionCell=`<td data-field="contributions"><div class="cost-dash-bar">${bar}</div></td>`;
+  return `${groupRow}<tr data-action="open-cost-flow-row" data-code="${esc(row.code)}" data-scope="${kind}">${productCells}${assemblyCells}${valueCells}${contributionCell}</tr>`
+ }).join('');
+ const tabs=[['part','Parts'],['assembly','Assemblies'],['kit','Kits']],columnCount=columnSpecs.length;
+ $('#app').innerHTML=`<h2>COST DASHBOARD</h2>${data.europe_rates_unset?'<p class="status-pill status-amber">Europe rates not set</p>':''}<div class="tabs">${tabs.map(([key,label])=>`<button class="${kind===key?'active':''}" data-action="cost-dashboard-kind" data-kind="${key}">${label}</button>`).join('')}</div><div class="toolbar"><label>Destination <select class="field" data-action="cost-dashboard-destination">${[['AU','Australia'],['US','United States'],['EU','Europe']].map(([key,label])=>`<option value="${key}" ${destination===key?'selected':''}>${label}</option>`).join('')}</select></label><label>Group by <select class="field" data-action="cost-dashboard-group"><option value="">None</option><option value="classification" ${groupBy==='classification'?'selected':''}>Classification</option><option value="supplier" ${groupBy==='supplier'?'selected':''}>Supplier</option></select></label><label><input type="checkbox" data-action="cost-dashboard-below" ${below?'checked':''}> Below target</label><label><input type="checkbox" data-action="cost-dashboard-unpriced" ${unpriced?'checked':''}> Unpriced</label><button class="field" data-action="cost-dashboard-more">${showMore?'Fewer columns':'More columns'}</button></div><div class="scroll"><table class="cost-dashboard-table" data-show-extra="${showMore?'1':'0'}"><thead><tr>${header}</tr></thead><tbody>${body||`<tr><td colspan="${columnCount}" class="muted">No products match these filters.</td></tr>`}</tbody></table></div>`;
+}
+costDashboardView=costDashboardViewCorrected;
+document.addEventListener('click',event=>{const el=event.target.closest('[data-action="cost-dashboard-more"]');if(!el)return;event.stopImmediatePropagation();window.costDashboardMoreColumns=!window.costDashboardMoreColumns;costDashboardView()},true);
+const costFlowAuHintBase=costingView;costingView=async function(){await costFlowAuHintBase();const destination=window.costFlowDestination||'AU',product=window.costProducts?.find(row=>row.code===window.costCode);if(destination!=='AU'&&product?.au_sheet_overrides_ignored)document.querySelector('#app h2')?.insertAdjacentHTML('afterend','<p class="status-pill status-amber">AU sheet figure ignored</p>')};
 </script></body></html>"""
 
 
