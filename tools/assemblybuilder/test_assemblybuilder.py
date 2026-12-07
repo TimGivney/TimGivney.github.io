@@ -687,6 +687,15 @@ class AssemblyBuilderTests(unittest.TestCase):
         self.assertFalse(result["unpriced"])
         self.assertAlmostEqual(result["po_value_usd"], 100 * 0.05)
 
+    def test_flow_fx_editor_uses_non_china_origin_currency(self):
+        source = Path(ab.__file__).read_text()
+        start = source.index("const costFlowV4Base=costingView;")
+        end = source.index("document.addEventListener('change',event=>{const el=event.target.closest('[data-action=\"cost-flow-fx\"]')",
+                           start)
+        fx_editor = source[start:end]
+        self.assertIn("product.origin_currency", fx_editor)
+        self.assertIn("data-currency=\"${esc(currency)}\"", fx_editor)
+
     def test_duty_and_origin_apis_update_costing(self):
         self.con.execute("""INSERT INTO parts(key,part_number,exw_cny,hs_code)
                             VALUES('P-API-DUTY','P-API-DUTY',100,'HS-API')""")
