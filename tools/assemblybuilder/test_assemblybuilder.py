@@ -696,6 +696,13 @@ class AssemblyBuilderTests(unittest.TestCase):
         self.assertIn("product.origin_currency", fx_editor)
         self.assertIn("data-currency=\"${esc(currency)}\"", fx_editor)
 
+    def test_cost_setting_input_prefers_route_destination(self):
+        source = Path(ab.__file__).read_text()
+        start = source.index("async function saveCostSettingInput")
+        end = source.index("async function saveCostProductInput", start)
+        helper = source[start:end]
+        self.assertIn("destination:el.dataset.destination||window.costFlowDestination", helper)
+
     def test_duty_and_origin_apis_update_costing(self):
         self.con.execute("""INSERT INTO parts(key,part_number,exw_cny,hs_code)
                             VALUES('P-API-DUTY','P-API-DUTY',100,'HS-API')""")
