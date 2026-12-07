@@ -351,6 +351,18 @@ class AssemblyBuilderTests(unittest.TestCase):
         self.assertAlmostEqual(rollup["po_value_usd"], (100 + 56.25) * 1.45 * 0.1503)
         self.assertIn("paint", [block["type"] for block in ab.get_cost_flow(self.con, "assembly_bom", "AU")])
 
+    def test_non_china_assembly_paint_is_converted_into_origin_currency(self):
+        self.con.execute("INSERT OR REPLACE INTO fx_usd(currency,usd_per_unit,updated) "
+                         "VALUES('ZAR',0.05,'test')")
+        self.con.execute("""INSERT INTO assemblies(code,name,type,origin,origin_currency,origin_cost,
+                            paint_hours,paint_rate_cny,paint_material_cny,paint_tools_cny)
+                            VALUES('ASM-ZA-PAINT','ZA paint','ASSEMBLY','ZA','ZAR',100,0.25,25,50,0)""")
+        self.con.commit()
+
+        result = ab.evaluate_cost_product(self.con, "ASM-ZA-PAINT", "assembly", "US")
+        expected = 100 * 0.05 + 56.25 * 0.1503
+        self.assertAlmostEqual(result["po_value_usd"], expected)
+
     def test_seed_cost_defaults_preserves_disabled_legacy_assembly_blocks(self):
         blocks = ab.default_cost_flow("assembly_bom")
         blocks[2]["enabled"] = False

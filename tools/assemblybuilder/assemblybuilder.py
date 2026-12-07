@@ -861,11 +861,15 @@ def evaluate_cost_product(con: sqlite3.Connection, code: str, scope: str = "part
                 if running_currency == "CNY":
                     running += paint_cny
                 else:
-                    rate = fx.get("CNY")
-                    if paint_cny and not rate:
+                    cny_rate = fx.get("CNY")
+                    running_rate = 1 if running_currency == "USD" else fx.get(running_currency)
+                    if paint_cny and not cny_rate:
                         missing.append("no FX rate for CNY")
+                    elif paint_cny and not running_rate:
+                        missing.append(f"no FX rate for {running_currency}")
                     else:
-                        running += paint_cny * (1 + setting_value("internal_markup_pct") / 100) * (rate or 0)
+                        conversion = cny_rate / running_rate if cny_rate and running_rate else 0
+                        running += paint_cny * (1 + setting_value("internal_markup_pct") / 100) * conversion
             elif kind == "kit_labour":
                 rate = fx.get("CNY")
                 amount = number(product.get("labour_cny"), 0) or 0
