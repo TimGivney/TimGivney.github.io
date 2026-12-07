@@ -676,15 +676,17 @@ def evaluate_cost_product(con: sqlite3.Connection, code: str, scope: str = "part
         product = dict(record)
         scope = "part"
 
-    if scope == "assembly" and product.get("exw_cny") is None:
+    origin = clean(product.get("origin")).upper() or "CN"
+    origin_currency = "CNY" if origin == "CN" else clean(product.get("origin_currency")).upper()
+    local_supply = bool(product.get("local_supply")) or origin == destination
+    if scope == "assembly" and product.get("exw_cny") is None and not (
+            origin != "CN" and number(product.get("origin_cost")) is not None and origin_currency):
         bom_result = evaluate_cost_product(con, code, "assembly_bom", destination, stack, cache)
         result = {**bom_result, "scope": "assembly", "calculated_scope": "assembly_bom",
                   "fallback_from_bom": True}
         cache[cache_key] = result
         return result
 
-    origin = clean(product.get("origin")).upper() or "CN"
-    origin_currency = "CNY" if origin == "CN" else clean(product.get("origin_currency")).upper()
     settings = cost_settings(con, destination, origin)
     fx = _cost_fx(con)
     blocks = get_cost_flow(con, scope, destination)

@@ -637,6 +637,22 @@ class AssemblyBuilderTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertAlmostEqual(json.loads(content)["result"]["landed_usd"], 20 * 0.1503)
 
+    def test_non_china_assembly_quote_without_exw_uses_origin_cost(self):
+        self.con.execute("INSERT OR REPLACE INTO fx_usd(currency,usd_per_unit,updated) "
+                         "VALUES('ZAR',0.05,'test')")
+        self.con.execute("INSERT INTO parts(key,part_number,exw_cny,weight_kg) "
+                         "VALUES('P-ZA-CHILD','P-ZA-CHILD',1000,0)")
+        self.con.execute("""INSERT INTO assemblies(code,name,type,origin,origin_currency,origin_cost,weight_kg)
+                            VALUES('ASM-ZA-QUOTE','ZA quote','ASSEMBLY','ZA','ZAR',100,0)""")
+        self.con.execute("""INSERT INTO bom_lines(assembly_code,item,qty,part_key,description)
+                            VALUES('ASM-ZA-QUOTE','1',1,'P-ZA-CHILD','Expensive fallback child')""")
+        self.con.commit()
+
+        result = ab.evaluate_cost_product(self.con, "ASM-ZA-QUOTE", "assembly", "US")
+        self.assertFalse(result["fallback_from_bom"])
+        self.assertFalse(result["unpriced"])
+        self.assertAlmostEqual(result["po_value_usd"], 100 * 0.05)
+
     def test_duty_and_origin_apis_update_costing(self):
         self.con.execute("""INSERT INTO parts(key,part_number,exw_cny,hs_code)
                             VALUES('P-API-DUTY','P-API-DUTY',100,'HS-API')""")
