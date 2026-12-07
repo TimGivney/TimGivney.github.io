@@ -351,6 +351,18 @@ class AssemblyBuilderTests(unittest.TestCase):
         self.assertAlmostEqual(rollup["po_value_usd"], (100 + 56.25) * 1.45 * 0.1503)
         self.assertIn("paint", [block["type"] for block in ab.get_cost_flow(self.con, "assembly_bom", "AU")])
 
+    def test_seed_cost_defaults_preserves_disabled_legacy_assembly_blocks(self):
+        blocks = ab.default_cost_flow("assembly_bom")
+        blocks[2]["enabled"] = False
+        self.con.execute("UPDATE cost_flows SET blocks_json=? WHERE scope='assembly' AND destination='AU'",
+                         (json.dumps(blocks),))
+        self.con.commit()
+
+        ab.seed_cost_defaults(self.con)
+        saved = ab.get_cost_flow(self.con, "assembly", "AU")
+        labour = next(block for block in saved if block["type"] == "labour")
+        self.assertFalse(labour["enabled"])
+
     def test_duty_resolution_precedence_and_exemption(self):
         self.con.execute("INSERT OR REPLACE INTO cost_settings(key,value) VALUES('duty_pct','1')")
         self.con.execute("""INSERT INTO parts(key,part_number,exw_cny,hs_code)

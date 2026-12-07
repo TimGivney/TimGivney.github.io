@@ -550,7 +550,8 @@ def seed_cost_defaults(con: sqlite3.Connection) -> None:
         con.executemany("INSERT INTO fx_usd(currency,usd_per_unit,updated) VALUES(?,?,?)",
                         [(currency, rate, now()) for currency, rate in COST_FX_DEFAULTS.items()])
     con.execute("INSERT OR IGNORE INTO destination_overrides(destination,key,value) VALUES('US','duty_pct','48')")
-    legacy_assembly_shape = [(block["type"], block["label"], block.get("params", {}))
+    legacy_assembly_shape = [(block["type"], block["label"], block.get("params", {}),
+                              block.get("enabled", True))
                              for block in default_cost_flow("assembly_bom")]
     for destination in ("AU", "US", "EU"):
         for scope in ("part", "kit", "assembly_bom"):
@@ -560,7 +561,8 @@ def seed_cost_defaults(con: sqlite3.Connection) -> None:
                                (destination,)).fetchone()
         if existing:
             try:
-                existing_shape = [(block["type"], block["label"], block.get("params", {}))
+                existing_shape = [(block["type"], block["label"], block.get("params", {}),
+                                   block.get("enabled", True))
                                   for block in json.loads(existing["blocks_json"])]
             except (TypeError, ValueError, KeyError):
                 existing_shape = []
@@ -579,12 +581,14 @@ def seed_cost_defaults(con: sqlite3.Connection) -> None:
                 continue
             try:
                 existing = json.loads(flow["blocks_json"])
-                existing_shape = [(block["type"], block["label"], block.get("params", {})) for block in existing]
+                existing_shape = [(block["type"], block["label"], block.get("params", {}),
+                                   block.get("enabled", True)) for block in existing]
             except (TypeError, ValueError, KeyError):
                 continue
             current_default = default_cost_flow(scope)
             legacy_default = [block for block in current_default if block["type"] != "paint"]
-            legacy_shape = [(block["type"], block["label"], block.get("params", {})) for block in legacy_default]
+            legacy_shape = [(block["type"], block["label"], block.get("params", {}),
+                             block.get("enabled", True)) for block in legacy_default]
             if existing_shape == legacy_shape:
                 con.execute("UPDATE cost_flows SET blocks_json=?,updated=? WHERE scope=? AND destination=?",
                             (json.dumps(current_default), now(), scope, destination))
