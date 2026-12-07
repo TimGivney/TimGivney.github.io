@@ -699,6 +699,8 @@ def evaluate_cost_product(con: sqlite3.Connection, code: str, scope: str = "part
         if scope in ("part", "assembly") else True
     duty_pct, duty_source = resolve_cost_duty(
         con, code, destination, origin, clean(product.get("hs_code")), bool(product.get("duty_exempt")))
+    if local_supply:
+        duty_pct, duty_source = 0.0, "local"
     override_scope = scope if scope in ("part", "kit") else "assembly"
     override_choices = {row["checkpoint"]: bool(row["use_calculated"])
                         for row in con.execute("""SELECT checkpoint,use_calculated FROM cost_override_choices

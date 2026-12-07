@@ -538,6 +538,28 @@ class AssemblyBuilderTests(unittest.TestCase):
         self.assertAlmostEqual(dashboard["bom_rollup_usd"], bom["landed_usd"])
         self.assertAlmostEqual(dashboard["your_figure_usd"], 25)
 
+    def test_kit_rollup_excludes_duty_for_local_components(self):
+        self.con.execute("INSERT OR REPLACE INTO cost_settings(key,value) VALUES('hedge_pct','0')")
+        self.con.execute("""INSERT INTO parts(key,part_number,origin,origin_currency,origin_cost,weight_kg)
+                            VALUES('P-ORIGIN-LOCAL','P-ORIGIN-LOCAL','US','USD',100,0)""")
+        self.con.execute("""INSERT INTO parts(key,part_number,exw_cny,local_supply,weight_kg)
+                            VALUES('P-FLAG-LOCAL','P-FLAG-LOCAL',100,1,0)""")
+        self.con.execute("INSERT INTO assemblies(code,name,type) VALUES('KIT-LOCAL-ROLLUP','Local kit','KIT')")
+        self.con.executemany("""INSERT INTO bom_lines(assembly_code,item,qty,part_key)
+                                VALUES('KIT-LOCAL-ROLLUP',?,1,?)""",
+                             [("1", "P-ORIGIN-LOCAL"), ("2", "P-FLAG-LOCAL")])
+        self.con.execute("INSERT INTO assemblies(code,name,type) "
+                         "VALUES('ASM-LOCAL-ROLLUP','Local assembly','ASSEMBLY')")
+        self.con.execute("""INSERT INTO bom_lines(assembly_code,item,qty,part_key)
+                            VALUES('ASM-LOCAL-ROLLUP','1',1,'KIT-LOCAL-ROLLUP')""")
+        self.con.commit()
+
+        kit = ab.evaluate_cost_product(self.con, "KIT-LOCAL-ROLLUP", "kit", "US")
+        assembly = ab.evaluate_cost_product(self.con, "ASM-LOCAL-ROLLUP", "assembly", "US")
+        expected = 100 + 100 * 1.45 * 0.1503
+        self.assertAlmostEqual(kit["landed_usd"], expected)
+        self.assertAlmostEqual(assembly["po_value_usd"], expected)
+
     def test_unpriced_kit_does_not_report_partial_landed_or_margins(self):
         self.con.execute("""INSERT INTO parts(key,part_number,description,exw_cny,weight_kg)
                             VALUES('P-PRICED','P-PRICED','Priced child',10,0)""")
